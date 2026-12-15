@@ -30,7 +30,7 @@ those same files and needs Stream C's `swarm_cli.rs` + Toppoli attestation test 
 - [ ] Gate G3: `ERROR_ARCHITECTURE_PLAN.md` Phase EA-3 (core `StorageError` / `LineError`) merged
 - [ ] Gate G4 (mirror phases CR-5, CR-6 only): human confirms this spec + a `COMBINED_GROUP4_SPEC.md`
       revision note satisfy AGENTS.md's Group 4 deferral condition
-- [ ] Gate G5: human answers spec §7 Q1–Q5 (Q2 and Q3 block CR-4/CR-5; Q1 blocks CR-7)
+- [ ] Gate G5: human answers spec §7 Q1–Q6 (Q3 blocks CR-4 and CR-7; Q2 and Q6 block CR-5; Q4 blocks CR-8; Q1 and Q5 block CR-9)
 
 ## Worktree lifecycle
 

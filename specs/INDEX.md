@@ -15,7 +15,7 @@ These were found while refreshing the index. Nothing was ticked or unticked to "
 - [ ] TODO:human — **TinmanSuite** (rustdoc-JSON semantic check in `core-engine/tests/trust_boundary_type_usage.rs`) has never actually run — blocked by rustdoc JSON format 61 vs pinned `rustdoc-types` 0.57 (expects format 57) and by the `core-engine/build.rs` fail-closed guard under nightly without rustfmt. The test prints "TinmanSuite skipped" and passes. (Group 2's "trust_boundary_type_usage test passes" therefore covers only the syn-based half.)
 - [ ] TODO:human — C11 `p2p/core/tests/test_pqc_bounds.c` never includes `<oqs/oqs.h>`, so the `OQS_ENABLE_SIG_*` macros are never defined and its 3 cases always print SKIP.
 - [ ] TODO:human — Redundancy Elimination Phase 13 ticks "Document accessor naming convention in `rust_instructions.md`", but `rust_instructions.md` contains no such section; and N7 asked for `MirrorDispatcher::known_peers()` → `get_known_peers()`, which the code does not have (Phase 13 instead renamed `get_peers()` → `known_peers()`). Decide which naming is intended and document it.
-- [ ] TODO:human — `rust_instructions.md` § Project baseline says all crates are on edition 2024; all three `Cargo.toml` and `rustfmt.toml` say `2021` (see `rust_language_development_upkeep.md` UPK-2).
+- [ ] TODO:human — `rust_instructions.md` § Project baseline declares edition 2024 (worded for the `foolish/` workspace); the Foretias `p2p/` crates (all three `Cargo.toml`) and `rustfmt.toml` are on `2021`. Migrate or add a Foretias baseline line (see `rust_language_development_upkeep.md` UPK-2).
 - [ ] TODO:human — `REDUNDANCY_ELIMINATION_SPEC.md` M4 (`P2PNodeConfig` hierarchy) and M9 (error architecture) @Agent replies await LGTM. M9 now carries an `(@Human, … LGTM to resolve?)` pointer to `ERROR_ARCHITECTURE_SPEC.md`; M4 is about config and no spec carries it yet.
 
 ---
@@ -115,7 +115,7 @@ These were found while refreshing the index. Nothing was ticked or unticked to "
 - **4b:** ✅ Calendar Active Mirroring (4b.1-4b.5 merged, StartStream placeholder deferred)
 - **4c:** ✅ Calendar Proof of Storage (C11 merkle, FFI, CalendarBlock, prove_storage, handlers, probity, integration tests)
 - **4d:** ⚠️ GNF/FB Mutual Attestation — **implemented in handlers; production wiring via LOCAL_SWARM_ENABLEMENT.** Correction 2026-12-15: production `serve` never schedules mutual attestation (`every_n_chronons` is read only by the startup banner) and never wires Communerd/Chronomatter into the worker pool (`start_default_pool_with_dispatcher` passes `None, None`, `calendar/task_queue.rs:1046`), so the handlers only ever ran in tests. Toppoli does not exercise the CLI `serve` path.
-- **4e:** ✅ Chronon Retrieval + FB Verification (get_chronon/chain, VerifyFbRecorded, integration tests)
+- **4e:** ⚠️ Chronon Retrieval + FB Verification (get_chronon/chain, VerifyFbRecorded, integration tests) — the `get_chronon`/`get_chronon_chain` RPCs work, but the `VerifyFbRecorded` task has the same `ctx.communerd` gate as 4d (`calendar/task_queue.rs:881`), so in production `serve` it logs "no Communerd in WorkerContext" and skips; fixed by the same LOCAL_SWARM_ENABLEMENT Stream C wiring.
 - **Calendar signing key:** ✅ Calendar now owns its own Ed25519 signing key (per AGENTS.md signing boundary)
 
 **Calendar signing key implementation:**
@@ -201,7 +201,7 @@ These were found while refreshing the index. Nothing was ticked or unticked to "
 **Dependencies:** Phase 14 → Local Swarm Enablement Stream B merged.
 **Blocks:** Nothing critical.
 
-**Spun-out Majors (Phases 15–16):** `CALENDAR_REFACTORING_SPEC/PLAN.md`, `ERROR_ARCHITECTURE_SPEC/PLAN.md` (see TIER 4 below). Phase 17 created `rust_language_development_upkeep.md` (repo root).
+**Spun-out Majors (Phases 15–16):** `CALENDAR_REFACTORING_SPEC/PLAN.md`, `ERROR_ARCHITECTURE_SPEC/PLAN.md` (§8a, §8b below). Phase 17 created `rust_language_development_upkeep.md` (repo root).
 
 **Description:** Comprehensive code review found 37 redundancy findings (11 naming, 12 mechanism, 14 code) totaling ~1,470 estimated duplicated lines. Highest-impact: MirrorStore deletion (~276 lines), PQC signing macro (~190 lines), clean_auth accessor macro (~184 lines), PublicKeyBytes/SignatureBytes macro (~130 lines). Includes a bug vector: divergent default values across config files.
 
@@ -212,7 +212,7 @@ These were found while refreshing the index. Nothing was ticked or unticked to "
 | File | Open | Done | Status |
 |------|------|------|--------|
 | `specs/CALENDAR_REFACTORING_SPEC.md` | — | — | **SPECIFIED** 2026-12-15 |
-| `specs/CALENDAR_REFACTORING_PLAN.md` | 53 | 2 | **QUEUED** — gated on Local Swarm Enablement merge, Error Architecture EA-3, human answers Q1–Q5; mirror phases also gated on AGENTS.md Group 4 deferral |
+| `specs/CALENDAR_REFACTORING_PLAN.md` | 53 | 2 | **QUEUED** — gated on Local Swarm Enablement merge, Error Architecture EA-3, human answers Q1–Q6; mirror phases also gated on AGENTS.md Group 4 deferral |
 
 **Description:** 5-component Calendar (Calendar API, Storage API, `CalendarService` implementation receiving `CommunerdLine`/`TbidLine`, storage and executor handles; in-memory storage in core-engine; file-system storage in foretias-server). Also `TbidRecord`, MirrorStore consolidation, ProbityStore extraction behind a `ProbityScores` trait, `MirrorDispatcher` → TBID-keyed lines (removes `PeerAddr` from Calendar and the `Arc<Communerd>` in `WorkerContext`).
 
@@ -534,7 +534,7 @@ Group 2 (pre-flight)
                       │    ├── Stream 4b: Active Mirroring ✅ (4b.4c StartStream, 4b.6 deferred)
                       │    ├── Stream 4c: Proof of Storage ✅
                       │    ├── Stream 4d: GNF/FB Mutual Attestation ⚠️ handlers only → LOCAL_SWARM_ENABLEMENT
-                      │    └── Stream 4e: Chronon Retrieval + FB Verification ✅
+                      │    └── Stream 4e: Chronon Retrieval ✅ / VerifyFbRecorded task ⚠️ (same wiring gap)
                       │
                       ├──► POST7 Audit & Cleanup [COMPLETE ✅]
                       │

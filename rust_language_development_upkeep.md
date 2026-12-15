@@ -67,8 +67,9 @@ from blog posts — read the Unstable Book page when evaluating.
   (verified 2026-12-15 via the Unstable Book page
   [`fn_delegation`](https://doc.rust-lang.org/unstable-book/language-features/fn-delegation.html)).
 - Design: RFC [rust-lang/rfcs#3530](https://github.com/rust-lang/rfcs/pull/3530) "Function delegation"
-  — **open, not merged** as of 2026-12-15.
-- Feature gate introduced by [rust-lang/rust#117978](https://github.com/rust-lang/rust/pull/117978) (Nov 2023).
+  — **open, not merged** as of 2026-12-15 (read from the PR page via a summarizing fetch; re-verify).
+- Feature gate introduced by [rust-lang/rust#117978](https://github.com/rust-lang/rust/pull/117978) (Nov 2023;
+  from a web-search summary, not opened directly — re-verify).
 
 **Switch criteria** (all must hold):
 1. **Stable.** `fn_delegation` (or its successor) is on stable and at or below the workspace MSRV.
@@ -104,9 +105,10 @@ from blog posts — read the Unstable Book page when evaluating.
 **Opened:** 2026-12-15   **Status:** ready to evaluate
 
 **Current approach.** All three workspace crates and `rustfmt.toml` declare `edition = "2021"`.
-`rust_instructions.md` § Project baseline states the crates are already on edition 2024 and allows
-let-chains "when MSRV ≥ 1.88 and edition 2024" — so today that rule's condition is false, and the baseline
-statement is inaccurate.
+`rust_instructions.md` § Project baseline declares edition 2024 (its text refers to the `foolish/`
+workspace, as the file is shared with that project) and allows let-chains "when MSRV ≥ 1.88 and edition
+2024". The Foretias `p2p/` crates are on 2021, so for Foretias that rule's condition is false and the
+baseline does not describe this workspace.
 
 **Target.** Edition 2024 across the workspace (stable since Rust 1.85; toolchain here is 1.100).
 

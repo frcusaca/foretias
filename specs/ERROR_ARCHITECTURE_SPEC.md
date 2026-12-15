@@ -86,7 +86,9 @@ An error type may wrap (hold as `#[source]`) only:
 A component error never wraps its own crate error. Consequence for the existing code:
 `CleanAuthError::Crypto(NodeError)` must become `CleanAuthError::Crypto(CryptoError)` before `CoreError`
 may wrap `CleanAuthError` — every current construction site already starts from a `CryptoError`
-(see inventory), so this is mechanical.
+(see inventory), and a 2026-12-15 scan of `src/` found no implicit `?` conversion from `NodeError` into
+`CleanAuthError` (the `From<NodeError>` impl at `clean_auth.rs:476` serves only those explicit sites), so this
+appears mechanical; `cargo check --workspace` in plan EA-1 is the proof.
 
 **Correction to the M9 @Agent reply.** The reply said mutual wrapping causes "infinite recursion in
 `Display`/`Debug`". That is not what happens: a directly self-containing enum does not compile without
@@ -130,6 +132,12 @@ So: `impl From<PtPError> for TransportError` lives in foretias-client, mapping
 `Connect → Connect`, `Timeout → Timeout`, `Noise → Connect`, `Decode → Decode`, `Rpc → Rpc`, each boxing the
 original `PtPError` as source. `TransportError` stays `#[non_exhaustive]`; constructors
 (`TransportError::connect(msg)`, `.with_source(e)`) keep call sites short.
+
+**Blast radius.** Every variant changes shape (e.g. unit `Timeout` gains a source field, or becomes
+`Timeout { source: Option<…> }`), touching roughly the ~130 `TransportError` call sites that Redundancy
+Phase 7 migrated (`communerd/` + 5 test files). Constructors make most of these one-line edits; matches
+use `{ .. }` patterns. Plan EA-5 does this in one commit and must not run concurrently with other
+`communerd/` work.
 
 ### R5 — Crate error naming: `NodeError` → `CoreError` (design decision EA-2)
 
@@ -179,8 +187,11 @@ Core-engine component errors, each `thiserror`, `#[non_exhaustive]`, wrapping on
 ### R9 — Client and server errors
 
 - `ForetiasError` (client) becomes `thiserror` with typed sources:
-  `Network(#[from] TransportError)`, `Core(#[from] CoreError)`, `Dormant` (classified from
-  `CoreError::Dormant` / `ChronomatterError::Dormant`), `Crypto(#[from] CryptoError)`.
+  `Network(#[from] TransportError)`, `Core(#[from] CoreError)`, `Crypto(#[from] CryptoError)`. There is no
+  separate `Dormant` variant (it could not coexist with a blanket `#[from] CoreError`); instead
+  `ForetiasError::is_dormant()` answers by matching `Core(CoreError::Dormant(_))` /
+  `Core(CoreError::Chronomatter(ChronomatterError::Dormant))` (rust_instructions: a type answers questions
+  about itself).
   The `_ =>` arm in `From<NodeError>` (`foretias.rs:59-69`) disappears because the whole `CoreError` is kept
   as source rather than re-classified. `PtPError` reaches `ForetiasError` via `TransportError` (R4),
   giving the human's three-level chain.

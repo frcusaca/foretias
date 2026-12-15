@@ -5,7 +5,7 @@
 and the @Human notes attached to them. Created by Redundancy Elimination Phase 15.
 **Scope:** Major. `p2p/core-engine/`, `p2p/foretias-client/`, `p2p/foretias-server/`.
 **Paired plan:** `CALENDAR_REFACTORING_PLAN.md`
-**Status:** Specified, not started. Sequenced after Major "Local Swarm Enablement" (see §9).
+**Status:** Specified, not started. Sequenced after Major "Local Swarm Enablement" (see §6).
 **Line references:** alpha `74e0912` (2026-12-15). Re-verify before each phase; Local Swarm
 Enablement Stream C is actively editing `calendar/task_queue.rs`, `calendar/mod.rs`, `server/mod.rs`.
 
@@ -123,8 +123,11 @@ Errors returned through these traits use a core-level error type (`LineError`, s
 point between Phase 15 and Phase 16 of Redundancy Elimination.
 
 Trait style follows `rust_instructions.md` §1b.5/§2: generics over `dyn`. `CalendarService<S, L>` is
-generic over storage `S: CalendarStorage` and line provider `L: CommunerdLine`; native `async fn` in traits
-is used (core-engine already depends on `tokio` with `full`; it does **not** depend on `async-trait`). If a
+generic over storage `S: CalendarStorage` and line provider `L: CommunerdLine`. Async trait methods are
+written as `fn …(&self, …) -> impl Future<Output = …> + Send` (return-position `impl Trait` in traits), not
+bare `async fn`: bare `async fn` in a trait does not promise a `Send` future, and the workers are
+`tokio::spawn`ed (`task_queue.rs:295`), which requires `Send`. core-engine already depends on `tokio`
+(`full`); it does **not** depend on `async-trait`. If a
 `dyn` handle proves necessary (heterogeneous storage chosen at runtime by CLI flags), that is decided in the
 plan's Phase CR-3 with a measured reason, not by default.
 
@@ -189,7 +192,7 @@ Rules:
 The worker pool logic (`task_queue.rs:285-353`) moves here unchanged in behavior. `WorkerContext` loses
 `communerd` and `chronomatter` fields: attestation handlers receive a `TbidLine` from `lines.line_for(tbid)`
 and an internal-stamp callback (`Attester`, `callbacks.rs:19`) rather than `Arc<Chronomatter>`. Every
-spawned task keeps a `JoinHandle` and a shutdown path (closes Group 4 Phase 4b.6 shape, but see §9 gating).
+spawned task keeps a `JoinHandle` and a shutdown path (closes Group 4 Phase 4b.6 shape, but see §6 gating).
 
 Configuration examples the design must allow (human's stated goal):
 - CLI `stamp`/`verify`: in-memory storage, `OfflineLine`, 0 workers.
@@ -200,7 +203,7 @@ Configuration examples the design must allow (human's stated goal):
 
 - **`InMemoryCalendarStorage`** (core-engine): `HashMap<Tbid, Vec<…>>` behind `parking_lot::RwLock`, binary
   search per owner (behavior of `calendar.rs:42`). Built first; the shared storage conformance test suite
-  (plan CR-2) is written against the trait and run against it.
+  (plan CR-1) is written against the trait and run against it.
 - **`FsCalendarStorage`** (foretias-server): wraps `EncryptedJsonlCalendarStore` (`encrypted_jsonl.rs:75`),
   owns the LRU policy (`lru.rs`), Merkle `prove_storage` (`calendar_store/mod.rs:115`), and the `.tmp`
   crash-recovery logic now in core `Calendar::load` (`calendar.rs:170`). Must pass the same conformance suite.
@@ -239,6 +242,12 @@ client copy). Target:
   relationships").
 - Mirror RPCs become `TbidLine` methods (`mirror_announce`, `history_dump_chunk`, `history_dump_complete`,
   `mirror_health_check`) so they are scoped to one TBID by construction (Communerdette invariant 2).
+  AGENTS.md requires new line methods to return `CleanAuthenticated<R>` or `Unsupported`. Today these RPCs
+  return remote-asserted `bool`/`u64` (`task_queue.rs:118-143`) that nothing authenticates. Target: each
+  returns a small signed reply record (`MirrorAckRecord { mirror_tbid, subject_tbid, accepted, tick_count,
+  … }`, `BaseRecord`, signed by the mirror's Calendar key) delivered as `CleanAuthenticated<MirrorAckRecord>`
+  through the Take 3 gate; until that record exists the methods return `LineError::Unsupported` in
+  production paths rather than an unauthenticated success. Open question Q6.
 - `CalendarTask::{InitiateDump, StartStream, ExploreMirror, ExpireMirror}` carry `Tbid`, not `PeerAddr`.
 - `MirrorState.mirrors` / `health_failures` are keyed on `Tbid` (`task_queue.rs:155-158`).
 - **Peers without a known TBID** (discovered by address only, `TbidBindingStatus::Unknown`, `communerdette.rs:103`) are
@@ -342,3 +351,5 @@ StartStream (Group 4 Phase 4b.4c), Proof-of-Storage protocol changes, PQC genesi
   gossip layer sees peers?
 - **Q5.** Is `stamp_tbid` (`calendar.rs:17`, always equal to `tbid` today) still needed, or does `TbidRecord`
   subsume it?
+- **Q6.** Mirror replies: approve a signed `MirrorAckRecord` for `mirror_announce` / dump / health replies
+  (§3.8), or accept unauthenticated counts for liveness-only uses (health check) as a documented exception?
