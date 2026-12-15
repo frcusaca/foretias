@@ -433,30 +433,39 @@ Two error-return styles exist in handlers.rs: `resp_error(server, id, code, msg)
 
 ## Phase 15: Create Calendar Refactoring spec
 
-- [ ] Create `specs/CALENDAR_REFACTORING_SPEC.md` describing the 5-component Calendar architecture:
+- [x] Create `specs/CALENDAR_REFACTORING_SPEC.md` describing the 5-component Calendar architecture:
+      (2026-12-15 15:31)
   - Calendar API in core-engine (store/retrieve, FB, GNF)
   - Calendar Storage API in core-engine (storage/search interface)
   - Calendar API implementation in core-engine (logic only; receives handles: CommunerdetteLine or CommunerdLine, Storage API, thread pools)
   - In-memory storage in core-engine
   - File-system storage in foretias-server
-- [ ] Include TBIDRecord concept (from N3) — stored, transmitted, participates in verification chains
-- [ ] Include MirrorStore consolidation (from N6) — move to core-engine
-- [ ] Include ProbityStore logic extraction (from N5) — move core storage to server
-- [ ] Include MirrorDispatcher refactoring (from N1) — return TBIDs, not raw addresses
-- [ ] Include PeerAddr leakage fix (from N1) — Calendar shouldn't see raw RPC connector strings
-- [ ] Create `specs/CALENDAR_REFACTORING_PLAN.md` with implementation phases
+- [x] Include TBIDRecord concept (from N3) — stored, transmitted, participates in verification chains
+      (2026-12-15 15:31)
+- [x] Include MirrorStore consolidation (from N6) — move to core-engine
+      (2026-12-15 15:31)
+- [x] Include ProbityStore logic extraction (from N5) — move core storage to server
+      (2026-12-15 15:31)
+- [x] Include MirrorDispatcher refactoring (from N1) — return TBIDs, not raw addresses
+      (2026-12-15 15:31)
+- [x] Include PeerAddr leakage fix (from N1) — Calendar shouldn't see raw RPC connector strings
+      (2026-12-15 15:31)
+- [x] Create `specs/CALENDAR_REFACTORING_PLAN.md` with implementation phases
+      (2026-12-15 15:31)
 
 ---
 
 ## Phase 16: Create Error Architecture spec
 
-- [ ] Create `specs/ERROR_ARCHITECTURE_SPEC.md` describing:
+- [x] Create `specs/ERROR_ARCHITECTURE_SPEC.md` describing:
+      (2026-12-15 15:33)
   - Nested cause chains: PtPError → TransportError → ForetiasError via `#[source]`
   - `NodeError` rename evaluation (to `CoreError`) with domain variants
   - `Clock(String)` variant addition to NodeError
   - Guidelines for avoiding recursive error wrapping
   - Per-component error types (CalendarError, ChronomatterError) as `From`-convertible into NodeError
-- [ ] Create `specs/ERROR_ARCHITECTURE_PLAN.md` with implementation phases
+- [x] Create `specs/ERROR_ARCHITECTURE_PLAN.md` with implementation phases
+      (2026-12-15 15:33)
 
 ---
 
