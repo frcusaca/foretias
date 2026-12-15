@@ -119,7 +119,7 @@ traits*, and foretias-server implements them:
 | `ProbityScores` (§3.7) | server `ProbityStore` | core `ProbityStore` |
 
 Errors returned through these traits use a core-level error type (`LineError`, see
-`ERROR_ARCHITECTURE_SPEC.md` §4.3); `CommunerdetteError` converts into it with `From`. This is the coupling
+`ERROR_ARCHITECTURE_SPEC.md` §3 R8); `CommunerdetteError` converts into it with `From`. This is the coupling
 point between Phase 15 and Phase 16 of Redundancy Elimination.
 
 Trait style follows `rust_instructions.md` §1b.5/§2: generics over `dyn`. `CalendarService<S, L>` is
