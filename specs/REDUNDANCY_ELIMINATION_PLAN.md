@@ -472,7 +472,8 @@ Two error-return styles exist in handlers.rs: `resp_error(server, id, code, msg)
 ## Phase 17: fn_delegation tracking task
 
 - [ ] Add entry to `specs/INDEX.md` under Tier 5 (Deferred): `fn_delegation` nightly feature tracking
-- [ ] Add section to `rust_language_development_upkeep.md` documenting:
+- [x] Add section to `rust_language_development_upkeep.md` documenting: (created at repo root; item UPK-1)
+      (2026-12-15 15:35)
   - Current approach: `macro_rules!` for passthrough accessors (stable Rust)
   - Target: `#![feature(fn_delegation)]` when it stabilizes
   - Evaluation criteria: readability, correctness, efficiency vs macro approach
