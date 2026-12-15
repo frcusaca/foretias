@@ -5,6 +5,8 @@
 **Branch:** `redundancy-elimination`
 **Worktree:** `${HOME}/tmp/foretias-worktrees/REDUNDANCY_ELIMINATION_PLAN_4821`
 
+> **2026-12-15:** Phases 1–13 are merged on alpha. Phases 15–17 (docs only) were done on branch `redundancy-docs` in `/yolo/foretias/.claude/worktrees/redundancy-docs` — the organization slot policy (`/etc/claude-code/CLAUDE.md`) requires worktrees under `/yolo/foretias/.claude/worktrees/<name>`, overriding the AGENTS.md `${HOME}/tmp` path. Phase 14 remains open.
+
 ---
 
 ## Worktree Lifecycle
@@ -404,6 +406,8 @@ Virtually every integration test calls `get_tbid()`. Top files:
 
 ## Phase 14: Defer — JSON-RPC param extraction
 
+**Status (2026-12-15):** queued after Local Swarm Enablement Stream B (both rewrite `server/handlers.rs`). Error-return unification here is shared with `ERROR_ARCHITECTURE_SPEC.md` R9 (JSON-RPC mapping).
+
 **Risk:** LOW | **Occurrence count:** 54 `params.get()` calls | **Files changed:** 1
 
 ### Steps
@@ -433,37 +437,48 @@ Two error-return styles exist in handlers.rs: `resp_error(server, id, code, msg)
 
 ## Phase 15: Create Calendar Refactoring spec
 
-- [ ] Create `specs/CALENDAR_REFACTORING_SPEC.md` describing the 5-component Calendar architecture:
+- [x] Create `specs/CALENDAR_REFACTORING_SPEC.md` describing the 5-component Calendar architecture:
+      (2026-12-15 15:31)
   - Calendar API in core-engine (store/retrieve, FB, GNF)
   - Calendar Storage API in core-engine (storage/search interface)
   - Calendar API implementation in core-engine (logic only; receives handles: CommunerdetteLine or CommunerdLine, Storage API, thread pools)
   - In-memory storage in core-engine
   - File-system storage in foretias-server
-- [ ] Include TBIDRecord concept (from N3) — stored, transmitted, participates in verification chains
-- [ ] Include MirrorStore consolidation (from N6) — move to core-engine
-- [ ] Include ProbityStore logic extraction (from N5) — move core storage to server
-- [ ] Include MirrorDispatcher refactoring (from N1) — return TBIDs, not raw addresses
-- [ ] Include PeerAddr leakage fix (from N1) — Calendar shouldn't see raw RPC connector strings
-- [ ] Create `specs/CALENDAR_REFACTORING_PLAN.md` with implementation phases
+- [x] Include TBIDRecord concept (from N3) — stored, transmitted, participates in verification chains
+      (2026-12-15 15:31)
+- [x] Include MirrorStore consolidation (from N6) — move to core-engine
+      (2026-12-15 15:31)
+- [x] Include ProbityStore logic extraction (from N5) — move core storage to server
+      (2026-12-15 15:31)
+- [x] Include MirrorDispatcher refactoring (from N1) — return TBIDs, not raw addresses
+      (2026-12-15 15:31)
+- [x] Include PeerAddr leakage fix (from N1) — Calendar shouldn't see raw RPC connector strings
+      (2026-12-15 15:31)
+- [x] Create `specs/CALENDAR_REFACTORING_PLAN.md` with implementation phases
+      (2026-12-15 15:31)
 
 ---
 
 ## Phase 16: Create Error Architecture spec
 
-- [ ] Create `specs/ERROR_ARCHITECTURE_SPEC.md` describing:
+- [x] Create `specs/ERROR_ARCHITECTURE_SPEC.md` describing:
+      (2026-12-15 15:33)
   - Nested cause chains: PtPError → TransportError → ForetiasError via `#[source]`
   - `NodeError` rename evaluation (to `CoreError`) with domain variants
   - `Clock(String)` variant addition to NodeError
   - Guidelines for avoiding recursive error wrapping
   - Per-component error types (CalendarError, ChronomatterError) as `From`-convertible into NodeError
-- [ ] Create `specs/ERROR_ARCHITECTURE_PLAN.md` with implementation phases
+- [x] Create `specs/ERROR_ARCHITECTURE_PLAN.md` with implementation phases
+      (2026-12-15 15:33)
 
 ---
 
 ## Phase 17: fn_delegation tracking task
 
-- [ ] Add entry to `specs/INDEX.md` under Tier 5 (Deferred): `fn_delegation` nightly feature tracking
-- [ ] Add section to `rust_language_development_upkeep.md` documenting:
+- [x] Add entry to `specs/INDEX.md` under Tier 5 (Deferred): `fn_delegation` nightly feature tracking
+      (2026-12-15 15:36)
+- [x] Add section to `rust_language_development_upkeep.md` documenting: (created at repo root; item UPK-1)
+      (2026-12-15 15:35)
   - Current approach: `macro_rules!` for passthrough accessors (stable Rust)
   - Target: `#![feature(fn_delegation)]` when it stabilizes
   - Evaluation criteria: readability, correctness, efficiency vs macro approach
