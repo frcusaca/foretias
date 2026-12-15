@@ -240,3 +240,62 @@ fn set_multiaddr_then_resign() {
         other => panic!("re-signed record must be accepted, got {other:?}"),
     }
 }
+
+// ── Local Swarm Enablement R2: production signer ─────────────────────────────
+
+/// Record claiming `server`'s TBID, built the way `serve` registers itself.
+fn server_record(server: &foretias_server::server::TimeFamilyServer) -> PeerRegistrationRecord {
+    make_record(server.tbid().to_hex())
+}
+
+#[test]
+fn communerd_key_signed_registration_rejected() {
+    // Regression (pre-R2 production path): `register_and_discover` signed the
+    // record with Communerd's own freshly generated key while claiming the
+    // Chronomatter TBID, so every peer discarded every registration record.
+    let server = foretias_server::server::TimeFamilyServer::new("127.0.0.1:0", 1_000_000_000)
+        .expect("server");
+    let communerd_key =
+        crypto_server::new_software(ForetiasCurve::Ed25519).expect("libsodium must be available");
+    let mut record = server_record(&server);
+    let sig = communerd_key
+        .sign(&record.canonical_payload())
+        .expect("sign with communerd key");
+    record.set_signature(sig.bytes.to_vec());
+    match validate_peer_registration(&record, &*communerd_key) {
+        Ok(false) => {}
+        other => panic!("record not signed by its TBID owner must be rejected, got {other:?}"),
+    }
+}
+
+#[test]
+fn chronomatter_signed_registration_accepted_and_tamper_rejected() {
+    use foretias_server::communerd::RegistrationSigner;
+    // R2: the TBID owner (Chronomatter) signs; consumers verify against the
+    // TBID's Ed25519 key. A field modified after signing must be rejected.
+    let server = foretias_server::server::TimeFamilyServer::new("127.0.0.1:0", 1_000_000_000)
+        .expect("server");
+    let verifier =
+        crypto_server::new_software(ForetiasCurve::Ed25519).expect("libsodium must be available");
+    let mut record = server_record(&server);
+    let sig = server
+        .chronomatter()
+        .sign_registration(&record.canonical_payload())
+        .expect("chronomatter signs registration");
+    assert_eq!(
+        sig.len(),
+        64,
+        "registration carries the Ed25519 fast-key signature only"
+    );
+    record.set_signature(sig.clone());
+    match validate_peer_registration(&record, &*verifier) {
+        Ok(true) => {}
+        other => panic!("TBID-owner-signed record must be accepted, got {other:?}"),
+    }
+    record.set_json_rpc("10.0.0.66:4001".to_string());
+    record.set_signature(sig);
+    match validate_peer_registration(&record, &*verifier) {
+        Ok(false) => {}
+        other => panic!("tampered TBID-owner-signed record must be rejected, got {other:?}"),
+    }
+}

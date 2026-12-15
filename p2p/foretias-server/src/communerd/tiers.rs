@@ -150,26 +150,12 @@ impl CommunerdP2P {
         self.inner().bootstrap_dht(bootstrap_addrs).await
     }
 
-    /// Register self and discover peers via DHT.
-    pub async fn register_and_discover(
-        &self,
-        known_servers: Vec<String>,
-        namespace: &str,
-        tbid: foretias_core::foretias::types::Tbid,
-        chronon_ns: u64,
-        json_rpc_addr: &str,
-        max_peers: usize,
-    ) -> Result<(), NodeError> {
-        self.inner()
-            .register_and_discover(
-                known_servers,
-                namespace,
-                tbid,
-                chronon_ns,
-                json_rpc_addr,
-                max_peers,
-            )
-            .await
+    /// Register self and discover peers via DHT (spawns the background loop).
+    ///
+    /// # Errors
+    /// See [`Communerd::register_and_discover`].
+    pub fn register_and_discover(&self, req: super::DiscoveryRequest) -> Result<(), NodeError> {
+        self.inner().register_and_discover(req)
     }
 
     /// Local peer ID (available after P2P is enabled).

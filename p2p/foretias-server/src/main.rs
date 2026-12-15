@@ -15,6 +15,7 @@ use foretias_core::config::{TimeFamilyCliConfig, TimeFamilyConfig};
 use foretias_core::crypto_server;
 use foretias_core::foretias::tick::{CalendarLookup, ChrononRecord};
 use foretias_server::communerd::p2p::swarm::CommunerdRpcHandler;
+use foretias_server::communerd::{DiscoveryRequest, RegistrationSigner};
 
 use foretias_server::server::TimeFamilyServer;
 
@@ -60,7 +61,7 @@ enum Commands {
         /// libp2p peer multiaddr to dial (repeatable, e.g. "/ip4/127.0.0.1/tcp/9901/p2p/<PeerId>")
         #[arg(long)]
         p2p_dial: Vec<String>,
-        /// Known server address for self-registration (repeatable, host:port). Node dials known servers, registers its address, and discovers peers via DHT.
+        /// libp2p host:port of a known server (repeatable; its --p2p-listen port, not its RPC --addr). Node dials known servers, registers its address, and discovers peers via DHT.
         #[arg(long, short = 'k')]
         known_servers: Vec<String>,
         /// DHT namespace for Kademlia protocol isolation (default: "mainnet")
@@ -315,6 +316,25 @@ struct ServeConfig {
     max_discovered_peers: usize,
 }
 
+impl ServeConfig {
+    /// True when any flag expresses P2P intent, so Communerd must attach (R1).
+    ///
+    /// `--peer` (PtP seed list) counts as intent as well as every libp2p flag.
+    fn has_p2p_intent(&self) -> bool {
+        !self.peers.is_empty() || self.wants_libp2p_swarm()
+    }
+
+    /// True when the libp2p swarm must run: any libp2p-specific flag is set.
+    ///
+    /// `--peer` alone stays PtP-only (Noise_XX JSON-RPC) and starts no swarm.
+    fn wants_libp2p_swarm(&self) -> bool {
+        self.p2p_listen.is_some()
+            || !self.known_servers.is_empty()
+            || !self.p2p_dial.is_empty()
+            || !self.dht_bootstrap.is_empty()
+    }
+}
+
 fn default_request_timeout_secs() -> u64 {
     15
 }
@@ -419,7 +439,7 @@ async fn setup_p2p(
                 .parse()
                 .map_err(|e| format!("invalid --p2p-listen {listen_str}: {e}"))?,
         )
-    } else if !config.known_servers.is_empty() {
+    } else if config.wants_libp2p_swarm() {
         let port = foretias_server::communerd::p2p::swarm::find_free_port(port_range.clone())
             .map_err(|e| {
                 format!(
@@ -461,30 +481,35 @@ async fn setup_p2p(
         }
     }
 
-    if let Some(communerd) = server.communerd() {
-        if !config.dht_bootstrap.is_empty() {
-            communerd
-                .bootstrap_dht(config.dht_bootstrap.clone())
-                .await
-                .ok();
+    let Some(communerd) = server.communerd() else {
+        return Ok(p2p_listen_addr);
+    };
+    if communerd.local_peer_id().is_none() {
+        // PtP-only (`--peer` without libp2p flags): no swarm, no DHT.
+        return Ok(p2p_listen_addr);
+    }
+
+    if !config.dht_bootstrap.is_empty() {
+        if let Err(e) = communerd.bootstrap_dht(config.dht_bootstrap.clone()).await {
+            tracing::warn!(error = %e, "DHT bootstrap failed");
         }
     }
 
-    if let Some(communerd) = server.communerd() {
-        if !config.known_servers.is_empty() {
-            let tbid = server.tbid();
-            communerd
-                .register_and_discover(
-                    config.known_servers.clone(),
-                    &config.dht_namespace,
-                    tbid,
-                    chronon_ns,
-                    addr,
-                    config.max_discovered_peers,
-                )
-                .await
-                .ok();
-        }
+    // R2: self-register and discover whenever the swarm runs, so the first
+    // node (no known servers) still learns of late joiners. The loop runs in
+    // the background; RPC startup is not delayed.
+    let signer: Arc<dyn RegistrationSigner> = server.chronomatter().clone();
+    let request = DiscoveryRequest::builder()
+        .known_servers(config.known_servers.clone())
+        .namespace(config.dht_namespace.clone())
+        .tbid(server.tbid())
+        .chronon_ns(chronon_ns)
+        .json_rpc_addr(addr.to_string())
+        .max_peers(config.max_discovered_peers)
+        .signer(signer)
+        .build();
+    if let Err(e) = communerd.register_and_discover(request) {
+        tracing::warn!(error = %e, "DHT self-registration/discovery not started");
     }
 
     Ok(p2p_listen_addr)
@@ -536,7 +561,7 @@ async fn cmd_serve(config: ServeConfig) -> Result<(), Box<dyn std::error::Error>
     let (addr, chronon_ns, time_family_cfg) = build_time_family_config(&config)?;
     let server = create_server(&config, &addr, chronon_ns)?;
 
-    let server = if !config.peers.is_empty() {
+    let server = if config.has_p2p_intent() {
         Arc::new(server.with_communerd(time_family_cfg.communerd.clone()))
     } else {
         Arc::new(server)
@@ -556,12 +581,18 @@ async fn cmd_serve(config: ServeConfig) -> Result<(), Box<dyn std::error::Error>
     server.start_daemon_arc();
 
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            println!("\nShutting down...");
+        signal = shutdown_signal() => {
+            match signal {
+                Ok(name) => println!("\nShutting down ({name})..."),
+                Err(e) => eprintln!("Warning: signal handler failed ({e}); shutting down"),
+            }
         }
         _ = handle => {}
     }
 
+    if let Some(communerd) = server.communerd() {
+        communerd.stop_discovery();
+    }
     server.stop_daemon_arc();
 
     if let Err(e) = server.save() {
@@ -569,6 +600,18 @@ async fn cmd_serve(config: ServeConfig) -> Result<(), Box<dyn std::error::Error>
     }
 
     Ok(())
+}
+
+/// Resolve on SIGINT (Ctrl-C) or SIGTERM, returning the signal name (R6).
+///
+/// Both trigger the same graceful path, so `kill <pid>` persists the calendar
+/// exactly like Ctrl-C does.
+async fn shutdown_signal() -> std::io::Result<&'static str> {
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r.map(|()| "SIGINT"),
+        _ = sigterm.recv() => Ok("SIGTERM"),
+    }
 }
 
 fn parse_port_range(range_str: &str) -> Result<std::ops::Range<u16>, String> {
@@ -1042,5 +1085,60 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Verify { .. } => cmd_verify_main(cli.command).await,
         Commands::VerifyWithProof { .. } => cmd_verify_with_proof_main(cli.command).await,
         Commands::InspectAttestations { .. } => cmd_inspect_attestations_main(cli.command),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base() -> ServeConfig {
+        ServeConfig::builder()
+            .addr("127.0.0.1:4001".into())
+            .chronon_ns(1_000_000_000)
+            .build()
+    }
+
+    #[test]
+    fn no_p2p_flags_means_no_communerd() {
+        let c = base();
+        assert!(!c.has_p2p_intent());
+        assert!(!c.wants_libp2p_swarm());
+    }
+
+    #[test]
+    fn peer_alone_attaches_communerd_without_swarm() {
+        let c = ServeConfig {
+            peers: vec!["127.0.0.1:4002".into()],
+            ..base()
+        };
+        assert!(c.has_p2p_intent());
+        assert!(!c.wants_libp2p_swarm());
+    }
+
+    #[test]
+    fn every_libp2p_flag_attaches_communerd_and_starts_swarm() {
+        let cases = [
+            ServeConfig {
+                known_servers: vec!["127.0.0.1:16100".into()],
+                ..base()
+            },
+            ServeConfig {
+                p2p_listen: Some("/ip4/127.0.0.1/tcp/16100".into()),
+                ..base()
+            },
+            ServeConfig {
+                p2p_dial: vec!["/ip4/127.0.0.1/tcp/16100".into()],
+                ..base()
+            },
+            ServeConfig {
+                dht_bootstrap: vec!["/ip4/127.0.0.1/tcp/16100".into()],
+                ..base()
+            },
+        ];
+        for c in cases {
+            assert!(c.has_p2p_intent(), "{c:?} must attach Communerd (R1)");
+            assert!(c.wants_libp2p_swarm(), "{c:?} must start the swarm");
+        }
     }
 }
