@@ -463,7 +463,10 @@ fn test_trust_boundary_snapshot() {
     let tinman_violations = verify_semantic_invariants(&tinman_usages);
     snapshot.push_str("\n\n");
     if let Some(e) = tinman_skipped {
-        snapshot.push_str(&format!("=== TinmanSuite ===\n\n  (skipped: {})\n", e));
+        // The skip reason depends on the machine (nightly missing, rustdoc JSON
+        // format_version drift, ...), so keep it out of the approved snapshot.
+        println!("TinmanSuite skipped: {e}");
+        snapshot.push_str("=== TinmanSuite ===\n\n  (skipped: see test stdout for the reason)\n");
     } else {
         snapshot.push_str(&format_tinman_suite(&tinman_usages, &tinman_violations));
     }
