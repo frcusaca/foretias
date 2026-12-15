@@ -1,0 +1,111 @@
+# LOCAL_SWARM_ENABLEMENT_SPEC.md
+
+**Scope:** Major — make a multi-process local P2P swarm of `foretias serve` processes actually
+discover each other, mutually attest, and cross-verify, as promised by `HOWTO.md` §2–§4.
+**Status:** Approved for implementation (2026-12-15). Paired plan: `LOCAL_SWARM_ENABLEMENT_PLAN.md`.
+**Authority:** This spec does not invent protocol. Every behavior below is already specified in
+`CLI_SPECIFIED.md`, `FORETIAS_CLI_SPEC.md`, `COMBINED_GROUP4_SPEC.md` §5, and
+`COMBINED_GROUP7_COMMUNERDETTE_SPEC.md`; this spec records where the production `serve` path diverges
+from them and what must change.
+
+---
+
+## 1. Why this exists
+
+A read-only reconnaissance on 2026-12-15 (rustc 1.100, alpha `7cbd295`) ran
+`integration-tests/start_local_peers.py` at 3 and 10 peers and hand-launched meshes. Findings:
+
+- Peers start, tick, and stamp/verify against the **issuing** peer.
+- **No peer discovers another**, **no calendar records an external attestation**, and **a stamp issued
+  by A never verifies on B** (`valid: false`, exit 0).
+- Toppoli (16/16 pass) does not exercise the CLI `serve` path: it never calls `enable_p2p` or
+  `register_and_discover`, and constructs servers in-process. This is how Stream 4d was recorded as
+  COMPLETE in `INDEX.md` while being unwired in production.
+
+Git history confirms the periodic attestation trigger was never implemented (no commit ever consumed
+`every_n_chronons` outside tests/config) — this is unbuilt specified work, not a regression.
+
+## 2. Requirements
+
+### R1 — Communerd attachment (discovery prerequisite)
+`cmd_serve` attaches Communerd only when `--peer` is non-empty (`main.rs` `cmd_serve`). Communerd MUST be
+attached whenever any P2P intent is expressed: `--peer`, `--known-servers`, `--p2p-listen`,
+`--p2p-dial`, or `--dht-bootstrap`.
+
+### R2 — DHT self-registration actually happens
+Per `CLI_SPECIFIED.md` "Known Servers Flow": dial known servers, then self-register in the DHT and
+discover peers. Today:
+- the local listen multiaddr is copied once at swarm start (still `None`) instead of being shared/updated
+  (`communerd/mod.rs` `_local_multiaddr_arc`), and `NetworkEvent::ListenReady` is ignored;
+- `register_and_discover` therefore always errors, and `main.rs` discards both the bootstrap and
+  registration results with `.ok()`.
+
+Required: the listen address MUST be known before registration (wait for `ListenReady` with a bounded
+timeout); registration/bootstrap failures MUST be logged at WARN with cause (never silently dropped);
+registration SHOULD be retried with backoff so late-joining peers still register.
+Records remain signed per `rust_instructions.md` (signed DHT records, `canonical_payload`).
+
+### R3 — `--known-servers` semantics (resolved by existing spec)
+`CLI_SPECIFIED.md` defines `--known-servers host:port` as an address dialed via libp2p
+(`SwarmCommand::Dial`; example `192.168.1.1:9901`, a P2P port). The code follows this. The **script and
+HOWTO are wrong** (they pass RPC ports). Fix the tooling/docs, not the code. Help text SHOULD say
+"libp2p host:port of a known server". `FORETIAS_HOWTO_SPEC.md:85` is corrected accordingly.
+
+### R4 — Mutual attestation is scheduled and wired in production
+Per `COMBINED_GROUP4_SPEC.md` §5 ("Initiation is local"; "Calendar enqueues these tasks based on
+`MutualAttestConfig.every_n_chronons`"):
+- the production worker pool MUST be constructed with `Communerd` and `Chronomatter` handles
+  (today `start_default_pool_with_dispatcher` passes `None, None`, so every attestation handler skips:
+  log `verify_fb_recorded: no Communerd in WorkerContext`);
+- Calendar MUST enqueue `DoChrononAttestation` every `every_n_chronons` ticks (from
+  `--mutually-attest-every-chronons`, currently read only by the startup banner) against peers selected
+  from the peer pool, via `CommunerdetteLine` only;
+- received FB/GNF evidence MUST enter Calendar only as `CleanAuthenticated<R>` through Communerdette's
+  Take 3 gate, and be recorded so `inspect-attestations` shows a non-zero count;
+- priority invariant (calendar/mod.rs doc; AGENTS.md): attestation is priority 3 and MUST NOT block
+  tick recording or local verify.
+
+### R5 — Cross-peer verify works and cannot panic
+- The client (`foretias-client` `verify_remote`) MUST send `cross_node: true` when the stamp's TBID is not
+  the server's own (or always, letting the server decide); the CLI MUST report the server's actual
+  method/note rather than hard-coding `"method": "remote"`.
+- `tokio::runtime::Handle::current().block_on(...)` inside handlers that run within the per-connection
+  current-thread runtime (`handlers.rs` cross-node verify, route_stamp, `status`; also reachable from
+  libp2p inbound) MUST be eliminated (make handlers async or restructure). A failing regression test MUST
+  reproduce the panic first.
+- `verify-with-proof` against a non-issuing peer MUST fetch the slice **by TBID**, check
+  `records[0].tbid == foretis.tbid`, and return an **error** (not `false`) on mismatch/unavailability.
+
+### R6 — Operability for local swarms
+- `serve` MUST persist the calendar on SIGTERM as on SIGINT.
+- Per-peer state MUST NOT collide on one host: MirrorStore path derives from `--persist-path`
+  (not the fixed `/tmp/foretias-mirrors`); log destination SHOULD be per-peer or configurable; ANSI color
+  disabled when stdout is not a TTY.
+- `--max-discovered-peers` MUST be honored (currently ignored `_max_peers`).
+- Normal client disconnects MUST NOT log at ERROR; `NoPeersSubscribedToTopic` heartbeat failures SHOULD
+  be rate-limited/DEBUG.
+- A `foretias status --server host:port` CLI subcommand exposes the existing `status` JSON-RPC (peer
+  count, tick, TBID) so tooling stops POSTing HTTP to a Noise port.
+
+### R7 — Tooling and docs
+`start_local_peers.py`: honor `$CARGO_TARGET_DIR`/`cargo metadata` for binary discovery; pin per-peer
+`--p2p-listen` ports and pass `--known-servers` as libp2p addresses; use `foretias status` for `peers`;
+always shut down peers on EOF/exception (`finally`/`atexit`); send SIGINT or rely on R6 SIGTERM; unique
+stamp filenames; summary counts. Correct `HOWTO.md` and the `AGENTS.md` CLI section (flag spellings,
+`verify-with-proof`, persisted file names, output shapes) to match the binary.
+
+## 3. Acceptance (the definition of done)
+A multi-process integration test (`foretias-server/tests/swarm_cli.rs`, using
+`env!("CARGO_BIN_EXE_foretias")`, `#[ignore = "swarm: multi-process, ~60s"]` like Toppoli) that:
+1. starts 3 `serve` processes with pinned P2P ports and `--known-servers` pointing at peer 0;
+2. waits (bounded) until each reports ≥1 discovered peer via `foretias status`;
+3. stamps on A and verifies on B and C with `verify` and `verify-with-proof` → valid/verified true;
+4. after N chronons, each calendar shows ≥1 external attestation (`inspect-attestations`);
+5. kills one peer; survivors still verify existing stamps; SIGTERM'd peer's calendar is persisted.
+This test MUST be written first and observed failing.
+Plus: `start_local_peers.py --peers 10` scripted run shows non-zero peer counts and cross-verify success.
+
+## 4. Out of scope
+StartStream / MirrorDispatcher extensions (Group 4 deferred; gated by AGENTS.md on a Group 4 spec
+revision), PQC genesis verification (`tb_version >= 1` NotYetImplemented), DHT shared-key
+last-writer-wins redesign (record as a finding if observed), bindings.

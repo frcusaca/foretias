@@ -1,0 +1,62 @@
+# LOCAL_SWARM_ENABLEMENT_PLAN.md
+
+Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
+
+> **Worktree path deviation:** AGENTS.md prescribes `${HOME}/tmp/foretias-worktrees/...`; the
+> organization slot policy (`/etc/claude-code/CLAUDE.md`) requires worktrees under
+> `/yolo/foretias/.claude/worktrees/<name>`, which takes precedence. Suffix `7316` is fixed for this plan.
+> All streams branch from alpha **after** `gate-fixes` is merged (alpha green).
+> Integration branch: `swarm-enablement`; each stream merges into it, then it merges to alpha.
+
+- [x] Specify
+      (2026-12-15 15:23)
+- [x] Plan — scope approved by human ("Swarm first")
+      (2026-12-15 15:23)
+
+## Stream 0 — Integration branch + acceptance test (first)
+- [x] Create worktree `git worktree add -b swarm-enablement /yolo/foretias/.claude/worktrees/LOCAL_SWARM_ENABLEMENT_PLAN_7316 alpha`
+      (2026-12-15 15:23)
+- [ ] Write `foretias-server/tests/swarm_cli.rs` per spec §3 (ignored by default), observe it FAIL on
+      discovery; commit the failing test (ignored) with the observed failure recorded here.
+
+## Stream A — Discovery (owner files: `main.rs` cmd_serve/setup_p2p, `communerd/mod.rs` registration, `communerd/p2p/swarm.rs`)
+- [ ] Create worktree `git worktree add -b swarm-a-discovery /yolo/foretias/.claude/worktrees/swarm-a-discovery_7316 swarm-enablement`
+- [ ] R1: attach Communerd on any P2P intent (tests first)
+- [ ] R2: share/update local multiaddr on `ListenReady`; bounded wait before registration; retry w/ backoff
+- [ ] R2: replace `.ok()` on bootstrap/registration with WARN logging of cause
+- [ ] R3: `--known-servers` help text = libp2p host:port
+- [ ] R6: SIGTERM persists calendar; honor `--max-discovered-peers`
+- [ ] Acceptance test steps 1–2 pass
+- [ ] Verify work committed to `swarm-a-discovery`; merge into `swarm-enablement`
+
+## Stream B — Verify path (owner files: `server/handlers.rs` verify/route_stamp/status, `foretias-client/src/foretias.rs`, new `status` subcommand fn in `main.rs`)
+- [ ] Create worktree `git worktree add -b swarm-b-verify /yolo/foretias/.claude/worktrees/swarm-b-verify_7316 swarm-enablement`
+- [ ] Regression test reproducing nested `block_on` panic (cross_node verify / route_stamp / status); then remove nested `block_on`
+- [ ] R5: client sends `cross_node`; CLI reports server's method/note
+- [ ] R5: `verify-with-proof` fetches by TBID, checks TBID match, errors on mismatch (test: tampered/foreign TBID)
+- [ ] R6: `foretias status --server` subcommand
+- [ ] Verify work committed to `swarm-b-verify`; merge into `swarm-enablement`
+
+## Stream C — Attestation wiring (owner files: `calendar/task_queue.rs`, `calendar/mod.rs`, `server/mod.rs`)
+- [ ] Create worktree `git worktree add -b swarm-c-attest /yolo/foretias/.claude/worktrees/swarm-c-attest_7316 swarm-enablement`
+- [ ] R4: production pool constructed with Communerd + Chronomatter (tests first)
+- [ ] R4: Calendar schedules `DoChrononAttestation` every `every_n_chronons` via `CommunerdetteLine`; evidence recorded as `CleanAuthenticated<R>`
+- [ ] R4: Toppoli test: N peers, attestations recorded > 0, tick recording unaffected (priority invariant)
+- [ ] R6: per-peer MirrorStore path; disconnect logs below ERROR; heartbeat NoPeers rate-limited
+- [ ] Verify work committed to `swarm-c-attest`; merge into `swarm-enablement`
+
+## Stream D — Tooling + docs (owner files: `integration-tests/start_local_peers.py`, `HOWTO.md`, AGENTS.md CLI section, `specs/FORETIAS_HOWTO_SPEC.md`)
+- [ ] Create worktree `git worktree add -b swarm-d-tooling /yolo/foretias/.claude/worktrees/swarm-d-tooling_7316 swarm-enablement`
+- [ ] R7: binary discovery, shutdown on EOF/exception, unique stamp files, summary counts, SIGINT
+- [ ] R7: pinned `--p2p-listen` + libp2p `--known-servers`; `peers` via `foretias status` (after B)
+- [ ] R7: correct HOWTO.md + AGENTS.md CLI section against the built binary
+- [ ] Verify work committed to `swarm-d-tooling`; merge into `swarm-enablement`
+
+## Finalize
+- [ ] On `swarm-enablement`: `cargo fmt --check`, `cargo clippy --workspace --all-targets` (0 warnings),
+      `cargo test --workspace`, Toppoli `--include-ignored`, `swarm_cli` `--include-ignored` all pass
+- [ ] Scripted `start_local_peers.py --peers 10` run: peers discovered, cross-verify true, attestations > 0
+- [ ] Update `specs/INDEX.md` (correct Stream 4d status; register this Major)
+- [ ] Verify all work is complete in `/yolo/foretias/.claude/worktrees/LOCAL_SWARM_ENABLEMENT_PLAN_7316` and committed to `swarm-enablement`
+- [ ] Merge `swarm-enablement` to alpha
+- [ ] Remove stream worktrees
