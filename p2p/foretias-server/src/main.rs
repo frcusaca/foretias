@@ -136,6 +136,20 @@ enum Commands {
         #[arg(short, long, default_value = "127.0.0.1:4001")]
         server: String,
     },
+    /// Query a running server's status over the Noise transport and print it as JSON.
+    ///
+    /// Output (stdout, one JSON object): {"tbid": hex, "tbn": str, "tick_count": u64,
+    /// "peer_count": usize, "p2p_enabled": bool, "dormant": bool}. `peer_count` is
+    /// the size of the server's Communerd peer pool (0 when P2P is not enabled).
+    /// Exits non-zero when the server cannot be reached.
+    Status {
+        /// Server address (the Noise JSON-RPC --addr of `serve`, not the libp2p port)
+        #[arg(short, long, default_value = "127.0.0.1:4001")]
+        server: String,
+        /// RPC timeout in seconds
+        #[arg(long, default_value_t = 10)]
+        timeout_secs: u64,
+    },
     /// Inspect external attestations in a persisted calendar
     InspectAttestations {
         /// Path to calendar JSON file
@@ -679,17 +693,13 @@ async fn cmd_verify(config: VerifyConfig) -> Result<(), Box<dyn std::error::Erro
 
     let client = Foretias::connect_one("cli-verify".into(), config.server_addr.clone(), None)?;
 
-    let valid = client
-        .verify(&content, &foretis, &signature_bytes, sig_alg)
+    // Report the server's own verdict, method and note (e.g. "local" or "cross_node").
+    let outcome = client
+        .verify_detailed(&content, &foretis, &signature_bytes, sig_alg)
         .await
         .map_err(|e| format!("verify failed: {e}"))?;
 
-    let result = serde_json::json!({
-        "valid": valid,
-        "method": "remote",
-    });
-
-    let output = serde_json::to_string_pretty(&result)?;
+    let output = serde_json::to_string_pretty(&outcome)?;
     match config.verify_output {
         Some(path) => {
             std::fs::write(&path, &output).map_err(|e| format!("Failed to write {path}: {e}"))?
@@ -907,7 +917,10 @@ fn init_tracing_with_file() -> Result<(), Box<dyn std::error::Error>> {
 fn init_tracing_for_command(cmd: &Commands) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
         Commands::Serve { .. } => init_tracing_with_file()?,
-        Commands::Stamp { .. } | Commands::Verify { .. } | Commands::VerifyWithProof { .. } => {
+        Commands::Stamp { .. }
+        | Commands::Verify { .. }
+        | Commands::VerifyWithProof { .. }
+        | Commands::Status { .. } => {
             // No tracing for client commands — stdout must be clean JSON for pipe consumption
         }
         _ => {
@@ -1023,6 +1036,31 @@ async fn cmd_verify_with_proof_main(cmd: Commands) -> Result<(), Box<dyn std::er
     .await
 }
 
+/// Handle the `status` subcommand: print the server's `status` JSON-RPC result.
+async fn cmd_status_main(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
+    let Commands::Status {
+        server,
+        timeout_secs,
+    } = cmd
+    else {
+        unreachable!()
+    };
+    // Going through the client also initializes the crypto backend that the
+    // Noise handshake needs.
+    let client = Foretias::connect(
+        "cli-status".into(),
+        vec![server.clone()],
+        timeout_secs,
+        None,
+    )?;
+    let result = client
+        .remote_status()
+        .await
+        .map_err(|e| format!("status failed for {server}: {e}"))?;
+    println!("{}", serde_json::to_string_pretty(&result)?);
+    Ok(())
+}
+
 /// Handle the `inspect-attestations` subcommand.
 fn cmd_inspect_attestations_main(cmd: Commands) -> Result<(), Box<dyn std::error::Error>> {
     let Commands::InspectAttestations { calendar } = cmd else {
@@ -1041,6 +1079,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Stamp { .. } => cmd_stamp_main(cli.command).await,
         Commands::Verify { .. } => cmd_verify_main(cli.command).await,
         Commands::VerifyWithProof { .. } => cmd_verify_with_proof_main(cli.command).await,
+        Commands::Status { .. } => cmd_status_main(cli.command).await,
         Commands::InspectAttestations { .. } => cmd_inspect_attestations_main(cli.command),
     }
 }

@@ -40,6 +40,9 @@ pub enum ForetiasError {
     Io(String),
     Network(String),
     Internal(String),
+    /// The calendar evidence needed to prove a stamp could not be obtained or
+    /// does not belong to the stamp's TBID; no verdict is possible.
+    ProofUnavailable(String),
 }
 
 impl std::fmt::Display for ForetiasError {
@@ -50,6 +53,9 @@ impl std::fmt::Display for ForetiasError {
             ForetiasError::Io(msg) => write!(f, "Foretias I/O error: {}", msg),
             ForetiasError::Network(msg) => write!(f, "Foretias network error: {}", msg),
             ForetiasError::Internal(msg) => write!(f, "Foretias internal error: {}", msg),
+            ForetiasError::ProofUnavailable(msg) => {
+                write!(f, "Foretias proof unavailable: {msg}")
+            }
         }
     }
 }
@@ -85,6 +91,68 @@ impl From<PtPError> for ForetiasError {
                 ForetiasError::Network(format!("RPC {code}: {message}"))
             }
         }
+    }
+}
+
+/// Result of a verify request, including how the answering side verified.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VerifyOutcome {
+    valid: bool,
+    method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+}
+
+impl VerifyOutcome {
+    fn local(valid: bool) -> Self {
+        Self {
+            valid,
+            method: "local".into(),
+            note: None,
+        }
+    }
+
+    /// Parse a server `verify` result (`{valid, method?, note?}`).
+    ///
+    /// # Errors
+    /// Returns `ForetiasError::Network` when `valid` is missing or not a boolean:
+    /// an unreadable verdict is never treated as `false`.
+    fn from_response(result: &serde_json::Value) -> Result<Self, ForetiasError> {
+        let valid = result
+            .get("valid")
+            .and_then(serde_json::Value::as_bool)
+            .ok_or_else(|| {
+                ForetiasError::Network(format!("verify response lacks boolean 'valid': {result}"))
+            })?;
+        let method = result
+            .get("method")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unreported")
+            .to_string();
+        let note = result
+            .get("note")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        Ok(Self {
+            valid,
+            method,
+            note,
+        })
+    }
+
+    /// Whether the stamp verified.
+    pub fn valid(&self) -> bool {
+        self.valid
+    }
+
+    /// How the verifier checked the stamp (`local`, `cross_node`, ...).
+    pub fn method(&self) -> &str {
+        &self.method
+    }
+
+    /// The verifier's explanation, when it gave one.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
     }
 }
 
@@ -345,18 +413,38 @@ impl Foretias {
         signature: &[u8],
         signature_algorithm: &str,
     ) -> Result<bool, ForetiasError> {
+        self.verify_detailed(content, foretis, signature, signature_algorithm)
+            .await
+            .map(|outcome| outcome.valid())
+    }
+
+    /// Verify a stamp and report how it was verified.
+    ///
+    /// Remote levels always request `cross_node`: the client does not know the
+    /// server's TBID, and the server verifies its own stamps locally anyway.
+    ///
+    /// # Errors
+    /// Returns an error when no verdict could be reached (transport failure, the
+    /// stamp owner unreachable, or a malformed server response).
+    pub async fn verify_detailed(
+        &self,
+        content: &[u8],
+        foretis: &ForetisRecord,
+        signature: &[u8],
+        signature_algorithm: &str,
+    ) -> Result<VerifyOutcome, ForetiasError> {
         match self.level {
             ClientLevel::Standalone => {
                 let cm = self.inner.chronomatter();
                 let calendar = self.inner.calendar();
-                let result = cm.verify(
+                let valid = cm.verify(
                     foretis,
                     signature,
                     signature_algorithm,
                     content,
                     calendar.as_ref(),
                 )?;
-                Ok(result)
+                Ok(VerifyOutcome::local(valid))
             }
             ClientLevel::Ptp | ClientLevel::P2p => {
                 self.verify_remote(content, foretis, signature, signature_algorithm)
@@ -373,21 +461,13 @@ impl Foretias {
         signature_algorithm: &str,
     ) -> Result<VerificationReport, ForetiasError> {
         let chronon_number = *foretis.chronon_number();
-        let records = self.calendar_slice(chronon_number, 2).await?;
-        if records.is_empty() {
-            return Err(ForetiasError::Network(format!(
-                "no calendar records found for chronon {}",
-                chronon_number
-            )));
-        }
+        let records = self
+            .calendar_slice_of(Some(foretis.tbid()), chronon_number, 2)
+            .await?;
+        let fetched_cal = FetchedCalendar::for_stamp(foretis, &records)?;
 
         let crypto =
             crypto_server::new_software(ForetiasCurve::Ed25519).map_err(ForetiasError::from)?;
-        let fetched_cal = FetchedCalendar {
-            record: records[0].clone(),
-            tbid: *foretis.tbid(),
-            tbn: foretis.tbn().to_string(),
-        };
         let verified = foretias_core::foretias::tick::verify(
             &*crypto,
             foretis,
@@ -412,6 +492,20 @@ impl Foretias {
         start: u64,
         count: u64,
     ) -> Result<Vec<ChrononRecord>, ForetiasError> {
+        self.calendar_slice_of(None, start, count).await
+    }
+
+    /// Fetch a calendar slice, optionally of a specific TBID's calendar.
+    ///
+    /// `None` asks for the answering side's own calendar. A standalone client
+    /// holds only its own calendar and returns it regardless of `tbid`; callers
+    /// must check the records' TBID.
+    async fn calendar_slice_of(
+        &self,
+        tbid: Option<&Tbid>,
+        start: u64,
+        count: u64,
+    ) -> Result<Vec<ChrononRecord>, ForetiasError> {
         match self.level {
             ClientLevel::Standalone => {
                 let calendar = self.inner.calendar();
@@ -420,8 +514,22 @@ impl Foretias {
                     .map_err(ForetiasError::from)?;
                 Ok(records)
             }
-            ClientLevel::Ptp | ClientLevel::P2p => self.calendar_slice_remote(start, count).await,
+            ClientLevel::Ptp | ClientLevel::P2p => {
+                self.calendar_slice_remote(tbid, start, count).await
+            }
         }
+    }
+
+    /// Fetch the connected server's `status` JSON-RPC result.
+    ///
+    /// # Errors
+    /// Returns `ForetiasError::Network` for a standalone client (no server) or
+    /// when the server cannot be reached.
+    pub async fn remote_status(&self) -> Result<serde_json::Value, ForetiasError> {
+        let Some(peer) = self.primary_peer() else {
+            return Err(ForetiasError::Network("no peer configured".into()));
+        };
+        Ok(noise_json_rpc(peer, "status", serde_json::json!({}), self.timeout()).await?)
     }
 
     pub fn public_key(&self) -> Option<[u8; 32]> {
@@ -550,7 +658,7 @@ impl Foretias {
         foretis: &ForetisRecord,
         signature: &[u8],
         signature_algorithm: &str,
-    ) -> Result<bool, ForetiasError> {
+    ) -> Result<VerifyOutcome, ForetiasError> {
         let Some(peer) = self.primary_peer() else {
             return Err(ForetiasError::Network("no peer configured".into()));
         };
@@ -560,27 +668,28 @@ impl Foretias {
             "foretis": foretis,
             "signature": hex::encode(signature),
             "signature_algorithm": signature_algorithm,
+            "cross_node": true,
         });
         let result = noise_json_rpc(peer, "verify", params, self.timeout()).await?;
-        let valid = result
-            .get("valid")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        Ok(valid)
+        VerifyOutcome::from_response(&result)
     }
 
     async fn calendar_slice_remote(
         &self,
+        tbid: Option<&Tbid>,
         start: u64,
         count: u64,
     ) -> Result<Vec<ChrononRecord>, ForetiasError> {
         let Some(peer) = self.primary_peer() else {
             return Err(ForetiasError::Network("no peer configured".into()));
         };
-        let params = serde_json::json!({
+        let mut params = serde_json::json!({
             "cal_chronon_start": start,
             "count": count,
         });
+        if let Some(tbid) = tbid {
+            params["tbid"] = serde_json::Value::from(tbid.to_hex());
+        }
         let result = noise_json_rpc(peer, "get_calendar_slice", params, self.timeout()).await?;
         let records: Vec<ChrononRecord> = serde_json::from_value(result).map_err(|e| {
             ForetiasError::Network(format!("calendar slice deserialization failed: {e}"))
@@ -598,6 +707,45 @@ struct FetchedCalendar {
     record: ChrononRecord,
     tbid: Tbid,
     tbn: String,
+}
+
+impl FetchedCalendar {
+    /// Select the record covering `foretis` from a fetched slice.
+    ///
+    /// # Errors
+    /// Returns `ForetiasError::ProofUnavailable` when the slice is empty or its
+    /// first record is not `foretis`'s TBID and chronon: verifying against any
+    /// other record would turn missing evidence into a false `verified: false`.
+    fn for_stamp(
+        foretis: &ForetisRecord,
+        records: &[ChrononRecord],
+    ) -> Result<Self, ForetiasError> {
+        let chronon_number = *foretis.chronon_number();
+        let Some(record) = records.first() else {
+            return Err(ForetiasError::ProofUnavailable(format!(
+                "no calendar records of TBID {} at chronon {chronon_number}",
+                foretis.tbid().to_hex()
+            )));
+        };
+        if record.tbid() != foretis.tbid() {
+            return Err(ForetiasError::ProofUnavailable(format!(
+                "calendar record TBID {} does not match stamp TBID {}",
+                record.tbid().to_hex(),
+                foretis.tbid().to_hex()
+            )));
+        }
+        if *record.chronon_number() != chronon_number {
+            return Err(ForetiasError::ProofUnavailable(format!(
+                "calendar record chronon {} does not match stamp chronon {chronon_number}",
+                record.chronon_number()
+            )));
+        }
+        Ok(Self {
+            record: record.clone(),
+            tbid: *record.tbid(),
+            tbn: foretis.tbn().to_string(),
+        })
+    }
 }
 
 impl CalendarLookup for FetchedCalendar {
@@ -876,5 +1024,76 @@ mod tests {
                 *f2.chronon_number()
             );
         });
+    }
+
+    /// Rewrite `foretis.tbid` to `other`'s TBID, as a tampering peer would.
+    fn with_tbid_of(foretis: &ForetisRecord, other: &ForetisRecord) -> ForetisRecord {
+        let mut value = serde_json::to_value(foretis).unwrap();
+        value["tbid"] = serde_json::to_value(other.tbid()).unwrap();
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn verify_with_proof_foreign_tbid_is_error_not_false() {
+        let issuer = Foretias::new("vwp-issuer".into(), None).unwrap();
+        let other = Foretias::new("vwp-other".into(), None).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let content = b"foreign tbid";
+            let (foretis, sig, alg) = issuer.stamp(content, "echo".into()).await.unwrap();
+            other.stamp(b"same chronon", "echo".into()).await.unwrap();
+            let result = other.verify_with_proof(content, &foretis, &sig, &alg).await;
+            assert!(
+                matches!(result, Err(ForetiasError::ProofUnavailable(_))),
+                "calendar of another TBID must be an error, got {result:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn verify_with_proof_tampered_tbid_is_error() {
+        let issuer = Foretias::new("vwp-tamper".into(), None).unwrap();
+        let other = Foretias::new("vwp-tamper-other".into(), None).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let content = b"tampered tbid";
+            let (foretis, sig, alg) = issuer.stamp(content, "echo".into()).await.unwrap();
+            let (other_foretis, _, _) = other.stamp(b"x", "echo".into()).await.unwrap();
+            let tampered = with_tbid_of(&foretis, &other_foretis);
+            let result = issuer
+                .verify_with_proof(content, &tampered, &sig, &alg)
+                .await;
+            assert!(
+                matches!(result, Err(ForetiasError::ProofUnavailable(_))),
+                "TBID mismatch must be an error, got {result:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn verify_detailed_standalone_reports_local_method() {
+        let client = Foretias::new("vd-standalone".into(), None).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (foretis, sig, alg) = client.stamp(b"detail", "echo".into()).await.unwrap();
+            let outcome = client
+                .verify_detailed(b"detail", &foretis, &sig, &alg)
+                .await
+                .unwrap();
+            assert!(outcome.valid());
+            assert_eq!(outcome.method(), "local");
+            assert_eq!(outcome.note(), None);
+        });
+    }
+
+    #[test]
+    fn verify_outcome_from_response_requires_valid_field() {
+        let missing = serde_json::json!({"method": "local"});
+        assert!(VerifyOutcome::from_response(&missing).is_err());
+        let full = serde_json::json!({"valid": false, "method": "cross_node", "note": "why"});
+        let outcome = VerifyOutcome::from_response(&full).unwrap();
+        assert!(!outcome.valid());
+        assert_eq!(outcome.method(), "cross_node");
+        assert_eq!(outcome.note(), Some("why"));
     }
 }

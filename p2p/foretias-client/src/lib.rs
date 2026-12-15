@@ -15,6 +15,6 @@ pub use communerd_reader::CommunerdReader;
 pub use config::{ForetiasConfig, P2pConfig, PtpConfig, StandaloneConfig};
 pub use foretias::{
     ClientLevel, Foretias, ForetiasError, ForetiasInner, ForetiasStatus, P2pJoinConfig,
-    VerificationReport,
+    VerificationReport, VerifyOutcome,
 };
 pub use noise_ptp::{noise_json_rpc, noise_json_rpc_typed, PtPError};
