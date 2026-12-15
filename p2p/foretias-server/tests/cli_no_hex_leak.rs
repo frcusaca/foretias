@@ -29,11 +29,9 @@ fn binary_path() -> String {
     if let Ok(path) = std::env::var("FORETIAS_CLI_PATH") {
         return path;
     }
-    let release = format!("{}/../target/release/foretias", env!("CARGO_MANIFEST_DIR"));
-    if std::path::Path::new(&release).exists() {
-        return release;
-    }
-    format!("{}/../target/debug/foretias", env!("CARGO_MANIFEST_DIR"))
+    // Cargo builds the `foretias` bin for integration tests and exposes its path,
+    // honouring CARGO_TARGET_DIR and the active profile (no stale release binary).
+    env!("CARGO_BIN_EXE_foretias").to_string()
 }
 
 /// Matches 64+ contiguous hex characters (case-insensitive).
