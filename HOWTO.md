@@ -225,7 +225,7 @@ foretias serve --addr 127.0.0.1:4002 --start-dormant --persist-path /tmp/foretia
 
 ## Section 2: Peering — Hundreds of Nodes
 
-> **Status (2026-12-15):** peer discovery, mutual attestation, and cross-peer verification (Steps 3 and 5 below, and Sections 3–4) require the **Local Swarm Enablement** work (`specs/LOCAL_SWARM_ENABLEMENT_SPEC.md`). Until it is merged, every peer starts, ticks, and stamps/verifies against **itself**, but `peers` cannot query peer counts and a stamp verifies only on the peer that issued it.
+> **Status (2026-12-15):** peer discovery, mutual attestation, and cross-peer verification (Steps 3 and 5 below, and Sections 3–4) require the **Local Swarm Enablement** work (`specs/LOCAL_SWARM_ENABLEMENT_SPEC.md`). Until it is merged, every peer starts, ticks, and stamps/verifies against **itself**, but the `foretias status` subcommand (and therefore the REPL `peers` command) is not yet available, and a stamp verifies only on the peer that issued it.
 
 A single server is fine for local demos. But foretias is designed for **networks**. This section shows how to spin up a swarm of peers, all auto-discovering and mutually attesting each other.
 
@@ -306,7 +306,7 @@ A background stats thread prints live summaries to stderr every 10 seconds. Only
 foretias> peers
 ```
 
-This runs `foretias status --server 127.0.0.1:<rpc port>` against every alive peer and prints each peer's tick and discovered-peer counts, then the distribution (numbers illustrative):
+This runs `foretias status --server 127.0.0.1:<rpc port>` against every alive peer and prints each peer's tick count and peer-pool size (`peer_count`), then the distribution (numbers illustrative):
 
 ```
  Idx     RPC     Ticks   Peer Count
@@ -412,7 +412,7 @@ The CLI downloads the relevant calendar records from peer #7, verifies them loca
 foretias status --server 127.0.0.1:5007
 ```
 
-This prints the peer's `status` as JSON: its `tbid`, `tbn`, `tick_count`, `peer_count` (peers discovered so far), and `dormant`. The REPL `peers` command runs this against every peer.
+This prints the peer's `status` as JSON: its `tbid`, `tbn`, `tick_count`, `peer_count` (the number of peers in its peer pool), and `dormant`. The REPL `peers` command runs this against every peer.
 
 ### Step 5: Stamp from a file
 
@@ -620,14 +620,14 @@ foretias verify -m "message" -F /tmp/stamp.json -s 127.0.0.1:5005
 # Verify with proof (client-side — downloads calendar records, verifies cryptographically):
 foretias verify-with-proof -m "message" -F /tmp/stamp.json -s 127.0.0.1:5005
 
-# Peer status (tick, TBID, discovered peer count):
+# Peer status (tick, TBID, peer-pool size):
 foretias status --server 127.0.0.1:5005
 
 # Stamp from file:
 foretias stamp -M /tmp/document.txt -s 127.0.0.1:5000 -o /tmp/stamp.json
 ```
 
-All CLI connections use the encrypted Noise_XX protocol on the RPC port. No raw JSON-RPC is exposed, so plain HTTP/`curl` to that port does not work. The libp2p ports (`--p2p-listen`) are for peer-to-peer traffic only; `--known-servers` takes a libp2p host:port, `-s/--server` takes an RPC host:port.
+All CLI connections use the encrypted Noise_XX protocol on the RPC port. No raw JSON-RPC is exposed, so plain HTTP/`curl` to that port does not work. The libp2p ports (`--p2p-listen`) are for P2P traffic only; `--known-servers` takes a libp2p host:port, `-s/--server` takes an RPC host:port.
 
 ---
 

@@ -503,7 +503,8 @@ target/release/foretias serve --addr 127.0.0.1:4002 --start-dormant --persist-pa
 target/release/foretias serve --addr 127.0.0.1:4001 --p2p-listen /ip4/127.0.0.1/tcp/9901 \
     --known-servers 127.0.0.1:9902 --mutually-attest-every-chronons 10
 
-# Static attestation peer (--peer = the other server's RPC host:port):
+# Static attestation peer (--peer host:port, repeatable; see CLI_SPECIFIED.md). Until
+# LOCAL_SWARM_ENABLEMENT R1/R4 land, --peer only attaches Communerd; no attestation traffic is sent:
 target/release/foretias serve --addr 127.0.0.1:4001 --peer 127.0.0.1:4002 --mutually-attest-every-chronons 10
 
 # Stamp a message (sends to running server via Noise+JSON-RPC; prints the stamp JSON):

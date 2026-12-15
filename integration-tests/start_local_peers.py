@@ -756,7 +756,7 @@ def cmd_demo_cli(session):
     print("# Verify on a different peer")
     print(f'foretias verify -m "hello world" -F {stamp} -s 127.0.0.1:{rpc2}')
     print("")
-    print("# Query a peer's status (tick, TBID, discovered peer count)")
+    print("# Query a peer's status (tick, TBID, peer-pool size; needs the `status` subcommand)")
     print(f"foretias status --server 127.0.0.1:{rpc}")
     print("")
     print("=== Two-Peer Swarm by Hand ===")
@@ -841,11 +841,13 @@ def cmd_peers(session):
     print(header)
     print("-" * len(header))
     for idx, port, ticks, pc in rows:
-        print(f"{idx:>4}  {port:>6}  {ticks:>8}  {pc:>11}")
+        print(f"{idx:>4}  {port:>6}  {str(ticks):>8}  {str(pc):>11}")
 
     unreachable = sum(1 for r in results if r is None)
-    tick_values = [t for _, _, t, _ in rows if isinstance(t, (int, float))]
-    peer_counts = [c for _, _, _, c in rows if isinstance(c, (int, float))]
+    tick_values = [t for _, _, t, _ in rows
+                   if isinstance(t, (int, float)) and not isinstance(t, bool)]
+    peer_counts = [c for _, _, _, c in rows
+                   if isinstance(c, (int, float)) and not isinstance(c, bool)]
     print("")
     print(f"  Queried {len(rows)} peers, {unreachable} unreachable.")
     if tick_values:
@@ -865,6 +867,13 @@ def shutdown_peers(session, reason):
             return
         session._shut_down = True
     session.stop_event.set()
+    # A second Ctrl-C / SIGTERM must not abort the shutdown half-way and
+    # leave peers running.
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass  # not in the main thread
 
     refresh_liveness(session.peers)
     died = [p for p in session.peers if not p["alive"] and not p["killed"]]
