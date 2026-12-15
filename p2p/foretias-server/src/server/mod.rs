@@ -280,10 +280,23 @@ impl TimeFamilyServer {
             if !self.calendar.task_queue_started() {
                 let dispatcher: Arc<dyn crate::calendar::MirrorDispatcher> =
                     Arc::clone(communerd) as Arc<dyn crate::calendar::MirrorDispatcher>;
-                let _state = self.calendar.start_task_queue_with_dispatcher(dispatcher);
+                // R4: attestation handlers need Communerd (for per-TBID
+                // CommunerdetteLines only) and Chronomatter (internal stamp).
+                let handles = crate::calendar::AttestationHandles {
+                    communerd: Arc::clone(communerd),
+                    chronomatter: Arc::clone(&self.chronomatter),
+                };
+                let _state = self
+                    .calendar
+                    .start_task_queue_with_handles(dispatcher, Some(handles));
+                let every_n = communerd.config().mutual_attest.every_n_chronons;
+                let targets: Arc<dyn crate::calendar::AttestationTargets> =
+                    Arc::clone(communerd) as Arc<dyn crate::calendar::AttestationTargets>;
+                self.calendar.enable_mutual_attestation(every_n, targets);
                 tracing::info!(
                     component = "server",
-                    "calendar task queue wired with Communerd MirrorDispatcher"
+                    every_n_chronons = every_n,
+                    "calendar task queue wired with Communerd (mirror dispatcher + attestation)"
                 );
             }
         }

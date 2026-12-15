@@ -13,12 +13,15 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use foretias_core::clock::{Clock, SystemClock};
 use foretias_core::foretias::callbacks::PeerAddr;
 use foretias_core::foretias::tick::ChrononRecord;
 use foretias_core::foretias::types::Tbid;
 use rand::Rng;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+use super::attestation::{AttestationOutcome, AttestationScheduler};
 
 /// Default size of the Calendar worker pool. Each worker is a long-lived
 /// `tokio::spawn` future that pulls one task at a time from the channel.
@@ -214,6 +217,17 @@ pub struct WorkerPool {
     pub handles: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// Handles the mutual-attestation handlers need. Production wiring
+/// (`TimeFamilyServer::start_daemon_arc`) always supplies both.
+///
+/// The handlers use `communerd` only to obtain a per-TBID
+/// `CommunerdetteLine` (`line_for_tbid`); they never touch transports.
+#[derive(Clone)]
+pub struct AttestationHandles {
+    pub communerd: Arc<crate::communerd::Communerd>,
+    pub chronomatter: Arc<foretias_core::chronomatter::Chronomatter>,
+}
+
 /// Per-worker context: dispatcher, mirror state, and a self-reference to the
 /// task sender so handlers can enqueue follow-up work.
 ///
@@ -236,6 +250,11 @@ pub struct WorkerContext {
     /// Used by attestation handlers to sign stamp payloads.
     pub(crate) signing_key:
         Option<Arc<parking_lot::Mutex<Option<foretias_core::core::identity::PrivKeyHandle>>>>,
+    /// Priority-3 attestation scheduler shared with Calendar; handlers report
+    /// outcomes here so the in-flight slot is released.
+    pub(crate) attestation: Arc<AttestationScheduler>,
+    /// Source of the local receive time stamped onto recorded attestations.
+    pub(crate) clock: Arc<dyn Clock>,
 }
 
 impl WorkerContext {
@@ -363,22 +382,33 @@ async fn handle_task(worker_id: usize, task: CalendarTask, ctx: &WorkerContext) 
 /// 6. Verify attestation was recorded on the target (best-effort)
 ///
 /// Gracefully degrades when Communerd or Chronomatter are not wired into the
-/// `WorkerContext` (placeholder mode).
+/// `WorkerContext` (placeholder mode). Every run reports its outcome to the
+/// attestation scheduler, which frees the target's in-flight slot.
 async fn handle_do_chronon_attestation(worker_id: usize, target_tbid: &str, ctx: &WorkerContext) {
+    let outcome = run_chronon_attestation(worker_id, target_tbid, ctx).await;
+    let target = Tbid::from_hex(target_tbid).ok();
+    ctx.attestation.finish(target.as_ref(), outcome);
+}
+
+async fn run_chronon_attestation(
+    worker_id: usize,
+    target_tbid: &str,
+    ctx: &WorkerContext,
+) -> AttestationOutcome {
     // ── Resource gate ────────────────────────────────────────────────────
     let Some(ref communerd) = ctx.communerd else {
         warn!(
             worker_id,
             target_tbid, "do_chronon_attestation: no Communerd in WorkerContext; skipping"
         );
-        return;
+        return AttestationOutcome::Failed;
     };
     let Some(ref chronomatter) = ctx.chronomatter else {
         warn!(
             worker_id,
             target_tbid, "do_chronon_attestation: no Chronomatter in WorkerContext; skipping"
         );
-        return;
+        return AttestationOutcome::Failed;
     };
 
     let tbid = match Tbid::from_hex(target_tbid) {
@@ -388,7 +418,7 @@ async fn handle_do_chronon_attestation(worker_id: usize, target_tbid: &str, ctx:
                 worker_id,
                 target_tbid, error = %e, "do_chronon_attestation: invalid target TBID hex"
             );
-            return;
+            return AttestationOutcome::Failed;
         }
     };
 
@@ -401,7 +431,7 @@ async fn handle_do_chronon_attestation(worker_id: usize, target_tbid: &str, ctx:
                 worker_id,
                 target_tbid, error = %e, "do_chronon_attestation: get_chronon failed"
             );
-            return;
+            return AttestationOutcome::Failed;
         }
     };
     let target_chronon = *target_record.inner().chronon_number();
@@ -414,19 +444,19 @@ async fn handle_do_chronon_attestation(worker_id: usize, target_tbid: &str, ctx:
     let Some((stamped, calendar_signature)) =
         stamp_and_sign_chronon_attestation(worker_id, target_tbid, ctx, chronomatter)
     else {
-        return;
+        return AttestationOutcome::Failed;
     };
 
-    // ── Step 5-6: Transmit and verify ────────────────────────────────────
+    // ── Steps 5-6: Transmit and record the remote's gated stamp ──────────
     transmit_chronon_attestation(
         worker_id,
         target_tbid,
         &line,
-        target_chronon,
         stamped,
         calendar_signature,
+        ctx,
     )
-    .await;
+    .await
 }
 
 fn stamp_and_sign_chronon_attestation(
@@ -469,13 +499,14 @@ async fn transmit_chronon_attestation(
     worker_id: usize,
     target_tbid: &str,
     line: &crate::communerd::CommunerdetteLine,
-    target_chronon: u64,
     stamped: foretias_core::foretias::tick::StampedForetis,
     _calendar_signature: foretias_core::foretias::types::SignatureBytes,
-) {
+    ctx: &WorkerContext,
+) -> AttestationOutcome {
     let foretis_bytes = stamped.foretis().sig_input_bytes();
-    let echo = format!("attest-{}", *stamped.foretis().chronon_number());
-    match line.stamp(foretis_bytes, echo.clone()).await {
+    let local_stamp_chronon = *stamped.foretis().chronon_number();
+    let echo = format!("attest-{local_stamp_chronon}");
+    match line.stamp(foretis_bytes, echo).await {
         Ok(remote_foretis) => {
             info!(
                 worker_id,
@@ -483,66 +514,98 @@ async fn transmit_chronon_attestation(
                 remote_chronon = *remote_foretis.inner().chronon_number(),
                 "do_chronon_attestation: mutual attestation complete"
             );
-            verify_chronon_attestation_recorded(
+            record_chronon_attestation(
                 worker_id,
                 target_tbid,
-                target_chronon,
                 line,
-                &echo,
+                local_stamp_chronon,
                 &remote_foretis,
+                ctx,
             )
-            .await;
+            .await
         }
         Err(e) => {
             warn!(
                 worker_id,
                 target_tbid, error = %e, "do_chronon_attestation: line.stamp() failed"
             );
+            AttestationOutcome::Failed
         }
     }
 }
 
-async fn verify_chronon_attestation_recorded(
+/// Record the remote's gated stamp on our latest tick at or before the local
+/// stamp's chronon. The remote tick it was made in is fetched through the
+/// same `CommunerdetteLine`, so both enter Calendar as `CleanAuthenticated`.
+async fn record_chronon_attestation(
     worker_id: usize,
     target_tbid: &str,
-    target_chronon: u64,
     line: &crate::communerd::CommunerdetteLine,
-    echo: &str,
+    local_stamp_chronon: u64,
     remote_foretis: &foretias_core::foretias::clean_auth::CleanAuthenticated<
         foretias_core::foretias::tick::ForetisRecord,
     >,
-) {
-    match line.get_chronon(target_chronon).await {
-        Ok(verified_record) => {
-            let record = verified_record.inner();
-            let remote_content_hash = *remote_foretis.inner().content_hash();
-            let attestation_present = record.external_attestations().iter().any(|att| {
-                att.foretis().echo() == echo && *att.foretis().content_hash() == remote_content_hash
-            });
-            if attestation_present {
-                debug!(
-                    worker_id,
-                    target_tbid,
-                    target_chronon,
-                    "do_chronon_attestation: FB verification — attestation recorded"
-                );
-            } else {
-                warn!(
-                    worker_id,
-                    target_tbid,
-                    target_chronon,
-                    "do_chronon_attestation: attestation not yet visible"
-                );
-            }
-        }
+    ctx: &WorkerContext,
+) -> AttestationOutcome {
+    let remote_chronon = *remote_foretis.inner().chronon_number();
+    let attester_tick = match line.get_chronon(remote_chronon).await {
+        Ok(tick) => tick,
         Err(e) => {
             warn!(
                 worker_id,
                 target_tbid,
-                target_chronon,
+                remote_chronon,
                 error = %e,
-                "do_chronon_attestation: FB verification query failed (best-effort)"
+                "do_chronon_attestation: attester tick fetch failed; not recorded"
             );
+            return AttestationOutcome::CompletedNotRecorded;
+        }
+    };
+    let received_at_ns = ctx.clock.now_ns().unwrap_or_default();
+
+    // Short critical section: never held across `.await`.
+    let result = {
+        let mut calendar = ctx.calendar_lookup.write();
+        let local_chronon = calendar
+            .ticks()
+            .iter()
+            .rev()
+            .map(|t| *t.chronon_number())
+            .find(|&n| n <= local_stamp_chronon);
+        local_chronon
+            .ok_or_else(|| {
+                foretias_core::error::NodeError::Internal(
+                    "no local tick at or before the attestation stamp".into(),
+                )
+            })
+            .and_then(|local_chronon| {
+                calendar
+                    .record_external_attestation(
+                        local_chronon,
+                        remote_foretis,
+                        &attester_tick,
+                        received_at_ns,
+                    )
+                    .map(|()| local_chronon)
+            })
+    };
+    match result {
+        Ok(local_chronon) => {
+            info!(
+                worker_id,
+                target_tbid,
+                local_chronon,
+                remote_chronon,
+                "do_chronon_attestation: external attestation recorded"
+            );
+            AttestationOutcome::Recorded
+        }
+        Err(e) => {
+            warn!(
+                worker_id,
+                target_tbid, error = %e, "do_chronon_attestation: recording failed"
+            );
+            AttestationOutcome::CompletedNotRecorded
         }
     }
 }
@@ -1029,31 +1092,25 @@ pub fn start_default_pool(
         Arc<parking_lot::Mutex<Option<foretias_core::core::identity::PrivKeyHandle>>>,
     >,
 ) -> (CalendarTaskSender, WorkerPool, Arc<MirrorState>) {
-    start_default_pool_with_dispatcher(calendar_lookup, None, signing_key)
-}
-
-/// Build the channel + spawn the default-sized worker pool with an optional
-/// `MirrorDispatcher`. Returns the sender, the worker pool, and the
-/// MirrorState handle (so callers can set local_tbid_hex, target_mirrors,
-/// inspect active mirrors, etc.).
-pub fn start_default_pool_with_dispatcher(
-    calendar_lookup: Arc<parking_lot::RwLock<foretias_core::foretias::Calendar>>,
-    dispatcher: Option<Arc<dyn MirrorDispatcher>>,
-    signing_key: Option<
-        Arc<parking_lot::Mutex<Option<foretias_core::core::identity::PrivKeyHandle>>>,
-    >,
-) -> (CalendarTaskSender, WorkerPool, Arc<MirrorState>) {
-    start_pool(calendar_lookup, dispatcher, None, None, signing_key)
+    start_pool(
+        calendar_lookup,
+        None,
+        None,
+        Arc::new(AttestationScheduler::default()),
+        signing_key,
+    )
 }
 
 /// Full-context pool constructor. Production callers (e.g. `TimeFamilyServer`)
-/// pass `Communerd` and `Chronomatter` so task handlers can access P2P and
-/// internal-stamping capabilities. Test/placeholder callers pass `None`.
+/// pass a dispatcher and [`AttestationHandles`] so task handlers can reach
+/// P2P (via `CommunerdetteLine`) and internal stamping. Test/placeholder
+/// callers pass `None`. `attestation` is shared with Calendar's tick-driven
+/// scheduler so handler completions release in-flight slots.
 pub fn start_pool(
     calendar_lookup: Arc<parking_lot::RwLock<foretias_core::foretias::Calendar>>,
     dispatcher: Option<Arc<dyn MirrorDispatcher>>,
-    communerd: Option<Arc<crate::communerd::Communerd>>,
-    chronomatter: Option<Arc<foretias_core::chronomatter::Chronomatter>>,
+    handles: Option<AttestationHandles>,
+    attestation: Arc<AttestationScheduler>,
     signing_key: Option<
         Arc<parking_lot::Mutex<Option<foretias_core::core::identity::PrivKeyHandle>>>,
     >,
@@ -1062,6 +1119,13 @@ pub fn start_pool(
     let mirror_state = Arc::new(MirrorState::default());
     *mirror_state.min_mirrors.write() = DEFAULT_MIN_MIRRORS;
     *mirror_state.target_mirrors.write() = DEFAULT_TARGET_MIRRORS;
+    let (communerd, chronomatter) = match handles {
+        Some(AttestationHandles {
+            communerd,
+            chronomatter,
+        }) => (Some(communerd), Some(chronomatter)),
+        None => (None, None),
+    };
     let ctx = WorkerContext {
         dispatcher,
         mirror_state: Arc::clone(&mirror_state),
@@ -1070,6 +1134,8 @@ pub fn start_pool(
         communerd,
         chronomatter,
         signing_key,
+        attestation,
+        clock: Arc::new(SystemClock),
     };
     let pool = spawn_workers(rx, DEFAULT_WORKER_COUNT, ctx);
     (tx, pool, mirror_state)

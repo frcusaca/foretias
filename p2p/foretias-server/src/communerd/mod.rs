@@ -1291,6 +1291,16 @@ impl Communerd {
         tracing::debug!(component = "communerd", peer = %peer_id, "communerd: self-registration refreshed");
     }
 
+    /// TBIDs that have a signature-validated DHT registration in the local
+    /// index. Used by Calendar to pick mutual-attestation targets.
+    pub fn discovered_tbids(&self) -> Vec<Tbid> {
+        self.tbid_index
+            .read()
+            .keys()
+            .filter_map(|hex| Tbid::from_hex(hex).ok())
+            .collect()
+    }
+
     pub fn lookup_tbid_cached(&self, tbid_hex: &str) -> Option<PeerRegistrationRecord> {
         self.tbid_index.read().get(tbid_hex).cloned()
     }

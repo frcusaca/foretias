@@ -1153,3 +1153,12 @@ mod tests {
         assert!(ca.is_authenticated_quickly());
     }
 }
+
+/// Test-only constructor for a gate-equivalent `CleanAuthenticated<T>` carrying
+/// signature entries. Never compiled into production builds.
+#[cfg(test)]
+impl<T> CleanAuthenticated<T> {
+    pub(crate) fn for_test_with_signatures(inner: T, signatures: Vec<SignatureEntry>) -> Self {
+        Self { inner, signatures }
+    }
+}
