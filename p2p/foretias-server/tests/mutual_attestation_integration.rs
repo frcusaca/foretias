@@ -308,6 +308,12 @@ impl foretias_server::calendar::AttestationTargets for StaticTargets {
 async fn scheduled_attestation_records_external_attestation() {
     use foretias_server::server::TimeFamilyServer;
 
+    // Surface the failing step: RUST_LOG=foretias_server::calendar=warn
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+
     let servers: Vec<Arc<TimeFamilyServer>> = (0..3)
         .map(|_| {
             let addr = format!("127.0.0.1:{}", find_available_port());

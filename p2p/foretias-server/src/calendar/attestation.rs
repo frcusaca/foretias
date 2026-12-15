@@ -2,7 +2,9 @@
 //!
 //! Calendar decides locally when to attest ("Initiation is local"): every
 //! `MutualAttestConfig.every_n_chronons` recorded ticks it picks one remote
-//! TBID and enqueues `CalendarTask::DoChrononAttestation`. This module holds
+//! TBID and enqueues `CalendarTask::DoChrononAttestation`. Recorded ticks
+//! are counted rather than tested by chronon number, because stamps consume
+//! chronon numbers and leave gaps in the recorded sequence. This module holds
 //! the pure scheduling decision and its bookkeeping so it can be unit-tested
 //! without a network; the task handler lives in `task_queue`.
 //!
@@ -45,6 +47,8 @@ pub struct AttestationStats {
     pub scheduled: u64,
     /// Scheduling points skipped because the in-flight set was full.
     pub skipped_busy: u64,
+    /// Scheduling points skipped because no remote TBID was known.
+    pub no_candidates: u64,
     /// `DoChrononAttestation` handler runs that finished (any outcome).
     pub attempted: u64,
     /// Runs whose remote stamp passed the Take 3 gate.
@@ -72,11 +76,13 @@ pub enum AttestationOutcome {
 pub struct AttestationScheduler {
     /// 0 disables scheduling.
     every_n_chronons: AtomicU64,
+    ticks_recorded: AtomicU64,
     max_in_flight: usize,
     in_flight: parking_lot::Mutex<HashSet<Tbid>>,
     round_robin: AtomicUsize,
     scheduled: AtomicU64,
     skipped_busy: AtomicU64,
+    no_candidates: AtomicU64,
     attempted: AtomicU64,
     completed: AtomicU64,
     recorded: AtomicU64,
@@ -94,11 +100,13 @@ impl AttestationScheduler {
     pub fn new(every_n_chronons: u64, max_in_flight: usize) -> Self {
         Self {
             every_n_chronons: AtomicU64::new(every_n_chronons),
+            ticks_recorded: AtomicU64::new(0),
             max_in_flight: max_in_flight.max(1),
             in_flight: parking_lot::Mutex::new(HashSet::new()),
             round_robin: AtomicUsize::new(0),
             scheduled: AtomicU64::new(0),
             skipped_busy: AtomicU64::new(0),
+            no_candidates: AtomicU64::new(0),
             attempted: AtomicU64::new(0),
             completed: AtomicU64::new(0),
             recorded: AtomicU64::new(0),
@@ -117,30 +125,28 @@ impl AttestationScheduler {
         self.every_n_chronons.load(Ordering::Relaxed)
     }
 
-    /// True when `chronon_number` is a scheduling point.
-    pub fn is_due(&self, chronon_number: u64) -> bool {
+    /// Count one recorded tick; true when it is a scheduling point (every
+    /// `every_n_chronons`-th recorded tick). Always false while disabled.
+    pub fn record_tick(&self) -> bool {
         let every_n = self.every_n_chronons();
-        every_n != 0 && chronon_number.is_multiple_of(every_n)
+        if every_n == 0 {
+            return false;
+        }
+        let count = self.ticks_recorded.fetch_add(1, Ordering::Relaxed) + 1;
+        count.is_multiple_of(every_n)
     }
 
-    /// Decide whether tick `chronon_number` schedules an attestation and
-    /// against whom. On `Some(target)` the target is reserved in the
-    /// in-flight set; the caller must enqueue it or call [`Self::release`].
-    pub fn select_target(
-        &self,
-        chronon_number: u64,
-        own_tbid: &Tbid,
-        candidates: &[Tbid],
-    ) -> Option<Tbid> {
-        if !self.is_due(chronon_number) {
-            return None;
-        }
+    /// Pick the attestation target for a due scheduling point. On
+    /// `Some(target)` the target is reserved in the in-flight set; the caller
+    /// must enqueue it or call [`Self::release`].
+    pub fn select_target(&self, own_tbid: &Tbid, candidates: &[Tbid]) -> Option<Tbid> {
         let mut eligible: Vec<Tbid> = candidates
             .iter()
             .filter(|t| *t != own_tbid)
             .copied()
             .collect();
         if eligible.is_empty() {
+            self.no_candidates.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         eligible.sort_unstable_by_key(Tbid::to_hex);
@@ -197,6 +203,7 @@ impl AttestationScheduler {
         AttestationStats {
             scheduled: self.scheduled.load(Ordering::Relaxed),
             skipped_busy: self.skipped_busy.load(Ordering::Relaxed),
+            no_candidates: self.no_candidates.load(Ordering::Relaxed),
             attempted: self.attempted.load(Ordering::Relaxed),
             completed: self.completed.load(Ordering::Relaxed),
             recorded: self.recorded.load(Ordering::Relaxed),
@@ -213,37 +220,43 @@ mod tests {
         Tbid::from_raw([b; 96])
     }
 
+    /// Drive one recorded tick; returns the selected target if due.
+    fn tick(s: &AttestationScheduler, candidates: &[Tbid]) -> Option<Tbid> {
+        if s.record_tick() {
+            s.select_target(&tbid(1), candidates)
+        } else {
+            None
+        }
+    }
+
     #[test]
     fn disabled_scheduler_never_selects() {
         let s = AttestationScheduler::new(0, 2);
-        for n in 0..10 {
-            assert_eq!(s.select_target(n, &tbid(1), &[tbid(2)]), None);
+        for _ in 0..10 {
+            assert_eq!(tick(&s, &[tbid(2)]), None);
         }
         assert_eq!(s.stats(), AttestationStats::default());
     }
 
     #[test]
-    fn selects_only_every_n_chronons() {
+    fn due_every_n_recorded_ticks() {
         let s = AttestationScheduler::new(3, 8);
-        let picked: Vec<u64> = (1..=9)
-            .filter(|&n| {
-                let t = s.select_target(n, &tbid(1), &[tbid(2), tbid(3), tbid(4)]);
-                if let Some(t) = t {
-                    s.finish(Some(&t), AttestationOutcome::Failed);
-                }
-                t.is_some()
-            })
-            .collect();
-        assert_eq!(picked, vec![3, 6, 9]);
-        assert_eq!(s.stats().scheduled, 3);
+        let due: Vec<bool> = (0..9).map(|_| s.record_tick()).collect();
+        assert_eq!(
+            due,
+            vec![false, false, true, false, false, true, false, false, true]
+        );
     }
 
     #[test]
-    fn never_selects_own_tbid() {
+    fn never_selects_own_tbid_and_counts_no_candidates() {
         let s = AttestationScheduler::new(1, 2);
-        assert_eq!(s.select_target(1, &tbid(1), &[tbid(1)]), None);
-        assert_eq!(s.select_target(2, &tbid(1), &[]), None);
-        assert_eq!(s.stats().skipped_busy, 0);
+        assert_eq!(tick(&s, &[tbid(1)]), None);
+        assert_eq!(tick(&s, &[]), None);
+        let stats = s.stats();
+        assert_eq!(stats.no_candidates, 2);
+        assert_eq!(stats.skipped_busy, 0);
+        assert_eq!(stats.scheduled, 0);
     }
 
     #[test]
@@ -251,8 +264,8 @@ mod tests {
         let s = AttestationScheduler::new(1, 1);
         let candidates = [tbid(4), tbid(2), tbid(3)];
         let mut seen = HashSet::new();
-        for n in 1..=3 {
-            let t = s.select_target(n, &tbid(1), &candidates).expect("target");
+        for _ in 0..3 {
+            let t = tick(&s, &candidates).expect("target");
             s.finish(Some(&t), AttestationOutcome::Recorded);
             seen.insert(t);
         }
@@ -263,9 +276,9 @@ mod tests {
     fn in_flight_cap_skips_instead_of_queueing() {
         let s = AttestationScheduler::new(1, 2);
         let candidates = [tbid(2), tbid(3), tbid(4)];
-        assert!(s.select_target(1, &tbid(1), &candidates).is_some());
-        assert!(s.select_target(2, &tbid(1), &candidates).is_some());
-        assert_eq!(s.select_target(3, &tbid(1), &candidates), None);
+        assert!(tick(&s, &candidates).is_some());
+        assert!(tick(&s, &candidates).is_some());
+        assert_eq!(tick(&s, &candidates), None);
         assert_eq!(s.in_flight_count(), 2);
         assert_eq!(s.stats().skipped_busy, 1);
     }
@@ -273,17 +286,17 @@ mod tests {
     #[test]
     fn same_target_is_not_attested_twice_concurrently() {
         let s = AttestationScheduler::new(1, 4);
-        let first = s.select_target(1, &tbid(1), &[tbid(2)]);
+        let first = tick(&s, &[tbid(2)]);
         assert_eq!(first, Some(tbid(2)));
-        assert_eq!(s.select_target(2, &tbid(1), &[tbid(2)]), None);
+        assert_eq!(tick(&s, &[tbid(2)]), None);
         s.finish(first.as_ref(), AttestationOutcome::Failed);
-        assert_eq!(s.select_target(3, &tbid(1), &[tbid(2)]), Some(tbid(2)));
+        assert_eq!(tick(&s, &[tbid(2)]), Some(tbid(2)));
     }
 
     #[test]
     fn finish_updates_counters_and_frees_slot() {
         let s = AttestationScheduler::new(1, 1);
-        let t = s.select_target(1, &tbid(1), &[tbid(2)]).expect("target");
+        let t = tick(&s, &[tbid(2)]).expect("target");
         s.finish(Some(&t), AttestationOutcome::Recorded);
         s.finish(None, AttestationOutcome::Failed);
         s.finish(None, AttestationOutcome::CompletedNotRecorded);

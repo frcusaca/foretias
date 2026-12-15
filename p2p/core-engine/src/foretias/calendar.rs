@@ -275,11 +275,13 @@ impl Calendar {
     ///
     /// Both inputs must have passed the Take 3 inbound gate (hence the
     /// `CleanAuthenticated` types): `attester_foretis` is the remote TBID's
-    /// stamp and `attester_tick` is the remote chronon it was made in.
+    /// stamp and `attester_tick` is the remote's recorded tick at stamping
+    /// time. A stamp consumes its own chronon number, which never gets a
+    /// tick record, so the tick is at or before the stamp's chronon.
     ///
     /// # Errors
     /// Returns `NodeError::InvalidInput` when the stamp and tick disagree on
-    /// TBID or chronon, when the attester is this calendar's own TBID, or when
+    /// TBID, when the tick is later than the stamp, when the attester is this calendar's own TBID, or when
     /// the stamp carries no gate-verified signature. Returns
     /// `NodeError::Internal` when `local_chronon` is not in this calendar.
     #[must_use = "recording an attestation may fail; the error must be handled"]
@@ -297,9 +299,9 @@ impl Calendar {
                 "attester stamp and attester tick have different TBIDs".into(),
             ));
         }
-        if foretis.chronon_number != tick.chronon_number {
+        if tick.chronon_number > foretis.chronon_number {
             return Err(NodeError::InvalidInput(
-                "attester stamp was not made in the supplied attester tick".into(),
+                "attester tick is later than the attester stamp".into(),
             ));
         }
         if foretis.tbid == self.tbid {
@@ -940,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn record_external_attestation_rejects_chronon_mismatch() {
+    fn record_external_attestation_rejects_tick_after_stamp() {
         let mut cal = local_calendar();
         let remote = Tbid::from_raw([0x22; 96]);
         let result = cal.record_external_attestation(
@@ -950,6 +952,22 @@ mod tests {
             0,
         );
         assert!(matches!(result, Err(NodeError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn record_external_attestation_accepts_tick_before_stamp() {
+        // Stamps consume their own chronon number; the attester's recorded
+        // tick at stamping time precedes it.
+        let mut cal = local_calendar();
+        let remote = Tbid::from_raw([0x22; 96]);
+        cal.record_external_attestation(
+            2,
+            &remote_stamp(remote, 40, true),
+            &remote_tick(remote, 39),
+            0,
+        )
+        .expect("record");
+        assert_eq!(cal.tick_at(2).unwrap().external_attestations.len(), 1);
     }
 
     #[test]

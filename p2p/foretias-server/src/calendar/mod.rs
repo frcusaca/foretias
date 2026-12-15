@@ -229,17 +229,20 @@ impl Calendar {
     /// Priority-3 scheduling point, called after a tick is recorded and the
     /// calendar lock is released. Cheap when not due; never blocks on I/O.
     fn schedule_attestation(&self, chronon_number: u64, own_tbid: &Tbid) {
-        if !self.attestation.is_due(chronon_number) {
+        if !self.attestation.record_tick() {
             return;
         }
         let Some(targets) = self.attestation_targets.read().clone() else {
             return;
         };
         let candidates = targets.attestation_candidates();
-        let Some(target) = self
-            .attestation
-            .select_target(chronon_number, own_tbid, &candidates)
-        else {
+        let Some(target) = self.attestation.select_target(own_tbid, &candidates) else {
+            debug!(
+                component = "calendar",
+                tick = chronon_number,
+                candidates = candidates.len(),
+                "calendar: attestation due but no eligible target"
+            );
             return;
         };
         let task = CalendarTask::DoChrononAttestation {
@@ -636,6 +639,20 @@ mod tests {
         assert_eq!(stats.failed, 3);
         assert!(!cal.attestation_wired());
         assert_eq!(cal.latest(), Some(6), "tick recording is unaffected");
+    }
+
+    #[tokio::test]
+    async fn attestation_schedules_on_recorded_tick_count_despite_gaps() {
+        // Stamps consume chronon numbers, so recorded ticks can be all odd.
+        let own = Tbid::from_raw([0x12; 96]);
+        let cal = Calendar::new(own, "attest-gaps");
+        cal.start_task_queue();
+        cal.enable_mutual_attestation(2, Arc::new(StaticTargets(vec![Tbid::from_raw([0x13; 96])])));
+        for n in [1u64, 3, 5, 7] {
+            cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+            assert!(wait_for(|| cal.attestation_in_flight() == 0).await);
+        }
+        assert_eq!(cal.attestation_stats().scheduled, 2);
     }
 
     #[test]

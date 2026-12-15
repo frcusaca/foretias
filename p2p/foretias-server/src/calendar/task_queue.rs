@@ -535,7 +535,7 @@ async fn transmit_chronon_attestation(
 }
 
 /// Record the remote's gated stamp on our latest tick at or before the local
-/// stamp's chronon. The remote tick it was made in is fetched through the
+/// stamp's chronon. The remote's tick at stamping time is fetched through the
 /// same `CommunerdetteLine`, so both enter Calendar as `CleanAuthenticated`.
 async fn record_chronon_attestation(
     worker_id: usize,
@@ -548,7 +548,11 @@ async fn record_chronon_attestation(
     ctx: &WorkerContext,
 ) -> AttestationOutcome {
     let remote_chronon = *remote_foretis.inner().chronon_number();
-    let attester_tick = match line.get_chronon(remote_chronon).await {
+    // The stamp consumed `remote_chronon` itself (no tick record exists for
+    // it); ask for the remote's tick just before it. The calendar rejects
+    // the pair if the returned tick is later than the stamp.
+    let attester_tick_number = remote_chronon.saturating_sub(1).max(1);
+    let attester_tick = match line.get_chronon(attester_tick_number).await {
         Ok(tick) => tick,
         Err(e) => {
             warn!(
