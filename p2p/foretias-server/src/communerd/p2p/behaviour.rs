@@ -1,5 +1,15 @@
 //! Foretias libp2p network behaviour.
 
+// rustc 1.100 reports `unreachable_code` ("unreachable call") inside the expansion of
+// libp2p-swarm-derive 0.35.1's `#[derive(NetworkBehaviour)]`. 0.35.1 is the newest derive
+// release compatible with libp2p 0.56, so this cannot be fixed here without a libp2p
+// upgrade. Derive-generated impls do not inherit attributes placed on the struct, so
+// the expectation has to be module-scoped.
+#![expect(
+    unreachable_code,
+    reason = "libp2p-swarm-derive 0.35 expansion; drop when upgrading libp2p"
+)]
+
 use libp2p::{
     gossipsub, identify, kad, ping, request_response, swarm::NetworkBehaviour, StreamProtocol,
 };

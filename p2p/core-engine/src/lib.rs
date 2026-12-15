@@ -13,6 +13,7 @@ pub mod error;
 pub mod foretias;
 #[cfg(test)]
 mod integration_tests;
+#[expect(unsafe_code, reason = "safe FFI wrapper over the C11 core")]
 pub mod noise;
 pub mod probity;
 pub mod snapshot_signature;

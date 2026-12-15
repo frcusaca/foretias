@@ -1,3 +1,5 @@
+#![expect(unsafe_code, reason = "exercises the raw C11 privkey FFI directly")]
+
 use std::sync::Once;
 
 use foretias_core::core::bindings::{

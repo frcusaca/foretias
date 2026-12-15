@@ -275,9 +275,13 @@ impl<T> CryptoServer for T where
 {
 }
 
+#[expect(unsafe_code, reason = "safe FFI wrapper over the C11 core")]
 pub mod kem_mlkem;
+#[expect(unsafe_code, reason = "safe FFI wrapper over the C11 core")]
 pub mod signing_dilithium;
+#[expect(unsafe_code, reason = "safe FFI wrapper over the C11 core")]
 pub mod signing_sphincs;
+#[expect(unsafe_code, reason = "safe FFI wrapper over the C11 core")]
 pub mod signing_tbid;
 pub mod software;
 

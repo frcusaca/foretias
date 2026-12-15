@@ -106,7 +106,6 @@ pub fn handle_stamp(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse
 struct RouteStampParams {
     target_tbid: String,
     content_hex: String,
-    content: Vec<u8>,
     echo: String,
 }
 
@@ -124,9 +123,13 @@ fn parse_route_stamp_params(params: &Value) -> Result<RouteStampParams, String> 
         .ok_or_else(|| "missing or invalid 'content' (hex string)".to_string())?
         .to_string();
 
-    let content = hex::decode(&content_hex).map_err(|e| format!("invalid hex: {e}"))?;
+    // Decoded only to validate the hex and enforce the size cap; the hex itself is
+    // what gets forwarded to the routed peer.
+    let content_len = hex::decode(&content_hex)
+        .map_err(|e| format!("invalid hex: {e}"))?
+        .len();
 
-    if content.len() > MAX_CONTENT_BYTES {
+    if content_len > MAX_CONTENT_BYTES {
         return Err(format!(
             "content exceeds maximum size of {MAX_CONTENT_BYTES} bytes"
         ));
@@ -141,7 +144,6 @@ fn parse_route_stamp_params(params: &Value) -> Result<RouteStampParams, String> 
     Ok(RouteStampParams {
         target_tbid,
         content_hex,
-        content,
         echo,
     })
 }
