@@ -70,21 +70,31 @@ Interactive peer manager that spawns, monitors, and controls dozens of foretias 
 #### Configuration
 - `--peers N` — number of peers to spawn (default: 50)
 - `--port-base N` — starting RPC port (default: 5000)
-- `--p2p-range start..end` — P2P port range (default: 9900..9999)
+- `--p2p-port-base N` — starting libp2p port; peer #i listens on `--p2p-listen /ip4/127.0.0.1/tcp/<N+i>` (default: 20000; must not overlap the RPC range, sized for hundreds of peers)
+- `--bootstrap-count K` — number of bootstrap peers whose libp2p address every peer gets as `--known-servers` (default: 3)
+- `--p2p-range start..end` — deprecated alias; `start` is used as `--p2p-port-base`
+- `--attest-every N` — passed as `--mutually-attest-every-chronons` (default: 1)
+- `--startup-timeout S` — seconds to wait for each peer's "listening" log line (default: 60)
 - `--chronon-ns N` — tick interval in nanoseconds (default: 1000000000 = 1s)
 - `--dht-namespace NAME` — DHT namespace (default: "howto-demo")
-- `--binary PATH` — path to foretias binary (auto-detect debug/release)
+- `--binary PATH` — path to foretias binary (auto-detect: `$CARGO_TARGET_DIR`, then `cargo metadata` `target_directory` run from `p2p/`, then `p2p/target`; release before debug; binaries whose `serve --help` lacks `--p2p-listen`/`--known-servers` are skipped as stale)
 - `--persist-dir DIR` — base directory for peer persist paths (default: temp dir)
 - `--stats-interval N` — seconds between live stat prints (default: 10; 0 disables)
 
 #### Peer Spawning
 - Each peer gets:
   - Unique RPC port (port_base + index)
+  - Unique pinned libp2p port (p2p_port_base + index), passed as `--p2p-listen /ip4/127.0.0.1/tcp/<port>`
   - Unique persist directory (`persist_dir/peer_<index>`)
   - Unique log file for output capture
-- All peers know all other peers via `--known-servers` flags (Rust code skips self-dial)
+- Every peer gets `--known-servers 127.0.0.1:<libp2p port>` for the first K bootstrap peers, excluding itself.
+  Per `CLI_SPECIFIED.md` ("Known Servers Flow") a known server is a **libp2p** host:port dialed via
+  `SwarmCommand::Dial` — never an RPC port. (The binary's self-dial filter compares against the RPC
+  address, so the script must not list a peer's own libp2p address.) Remaining peers are found via the DHT.
 - Peers start in batches (e.g., 10 at a time) with short delays for orderly startup
-- Script captures startup output to extract: TBID, TBN, listen address, P2P multiaddr, PeerId
+- Readiness = the peer's own `TimeFamilyServer TCP listening on` log line (bounded by `--startup-timeout`).
+  The script never probes the Noise RPC port with a bare TCP connect (that logs a spurious handshake failure).
+- Script captures startup output to extract: TBID, TBN
 
 #### Peer Tracking (internal data structure)
 Each peer tracked as:
@@ -94,7 +104,7 @@ Each peer tracked as:
     "tbid": str,           # hex string
     "tbn": str,            # time-being name
     "rpc_port": int,       # RPC listen port
-    "p2p_port": int,       # P2P port (if captured)
+    "p2p_port": int,       # pinned libp2p port (assigned by the script)
     "pid": int,            # process PID
     "alive": bool,         # whether process is still running
     "persist_path": str,   # persist directory path
@@ -112,14 +122,17 @@ A background Python thread runs alongside the REPL, continuously monitoring all 
 - Runs in a separate `threading.Thread` started after all peers are spawned
 - Polls each peer's log file every 3 seconds using a tail-file pattern (tracks file offset per peer, reads only new bytes since last poll)
 - Tracks per-peer and aggregate statistics:
-  - **Error count**: lines matching error patterns (case-insensitive: "error", "ERROR", "panic", "FAILED")
-  - **Warning count**: lines matching warning patterns ("warning", "WARN")
+  - **Error count**: lines at `ERROR` level (ANSI codes stripped, level column matched) and `panicked at` lines
+  - **Warning count**: lines at `WARN` level
+  - **Benign count**: ERROR/WARN lines for expected events (a CLI client closing its connection:
+    `read error: IO error: early eof` / `connection error: IO error: early eof`; `NoPeersSubscribedToTopic`),
+    counted separately and excluded from errors/warnings
   - **Tick count**: latest tick number observed per peer
 - Prints a summary to **stderr** (so as not to interfere with REPL stdin) every `--stats-interval` seconds (default 10):
 
 ```
 --- Live Stats (elapsed 45s) ---
-  Alive: 50/50  |  Errors: 0  |  Warnings: 2
+  Alive: 50/50  |  Errors: 0  |  Warnings: 2  |  Benign: 14
   Avg ticks/sec: 1.0  |  Highest tick: 47 (peer #12)
 ```
 
@@ -127,7 +140,7 @@ After a kill event, the summary reflects the new state:
 
 ```
 --- Live Stats (elapsed 120s) ---
-  Alive: 25/50  |  Errors: 3  |  Warnings: 5
+  Alive: 25/50  |  Errors: 3  |  Warnings: 5  |  Benign: 40
   Avg ticks/sec: 1.0  |  Highest tick: 118 (peer #7)
 ```
 
@@ -161,12 +174,16 @@ stats = {
 
 | Command | Description |
 |---------|-------------|
-| `status` | Table: index, TBID (short), RPC port, alive?, ticks |
-| `stats` | Full per-peer stats breakdown (errors, warnings, ticks) |
+| `status` | Table: index, TBID (short), RPC port, P2P port, alive?, ticks |
+| `stats` | Full per-peer stats breakdown (errors, warnings, benign, ticks) |
+| `peers` | Run `foretias status --server 127.0.0.1:<rpc>` on every alive peer; print tick and `peer_count` per peer plus min/max/mean/stdev. If the binary lacks the `status` subcommand, print one clear message instead. |
+| `sleep <seconds>` | Pause (stats thread keeps running) |
+| `demo-cli` | Print ready-to-copy CLI examples for the running swarm |
 | `kill-random N` | Kill N random alive peers. Accepts `N%` for percentage of alive peers. |
 | `kill-tbid <hex>` | Kill specific peer by TBID prefix match |
-| `stamp <port> <message>` | Run `foretias stamp -m "<message>" -s 127.0.0.1:<port>`, print result |
-| `verify <port> <message> <stamp.json>` | Run `foretias verify -m "<message>" -F <stamp.json> -s 127.0.0.1:<port>`, print result |
+| `stamp <port> <message>` | Run `foretias stamp -m "<message>" -s 127.0.0.1:<port> -o <persist_dir>/stamps/stamp_<seq>_p<port>.json` (unique per stamp), print result |
+| `verify <port> <message> <stamp.json\|last>` | Run `foretias verify -m "<message>" -F <stamp.json> -s 127.0.0.1:<port>`, print result |
+| `verify-with-proof <port> <message> <stamp.json\|last>` | Run `foretias verify-with-proof ...` (client-side proof), print result |
 | `help` | Print all commands |
 | `shutdown` | Graceful shutdown of all remaining peers, print summary |
 | `quit` | Same as shutdown |
@@ -179,13 +196,15 @@ stats = {
 
 #### Shutdown Summary
 ```
-=== Session Summary ===
-Peers started:    50
-Peers killed:     25
-Peers remaining:  25
-Stamps made:      3
-Verifications:    2
-Duration:         12m 34s
+=== Session Summary (shutdown command) ===
+Peers started:          50
+Peers killed (by user): 25
+Peers died unexpectedly: 0
+Peers stopped at exit:  25 (SIGINT: 25)
+Stamps made:            3
+Verifications:          2 (2 valid/verified)
+Duration:               12m 34s
+Persist base:           /tmp/foretias-local-peers-12345
 ```
 
 ### Dependencies
@@ -194,7 +213,11 @@ Duration:         12m 34s
 - Requires `foretias` binary built (debug or release)
 
 ### Behavioral Requirements
-- Script exits cleanly on Ctrl+C (SIGINT), killing all children and stopping the stats thread
+- Peers are ALWAYS stopped when the script exits — `shutdown`/`quit`, stdin EOF, Ctrl+C, SIGTERM/SIGHUP,
+  or an unexpected exception (`try/finally` + `atexit`; one idempotent shutdown path). Peers run in their own
+  session (`setsid`), so without this they would be orphaned.
+- Shutdown sends SIGINT first (serve persists its calendar on SIGINT), escalating to SIGTERM and then SIGKILL
+  after timeouts; every child is reaped. `kill-random`/`kill-tbid` send SIGTERM (escalating to SIGKILL).
 - `kill-random` with percentage rounds down
 - `stamp`/`verify` commands print the full CLI command being executed for transparency
 - If a peer process has already died, `status` reflects it without errors
