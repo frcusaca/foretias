@@ -483,35 +483,44 @@ cd p2p/core && make install PREFIX=/usr/local
 ### 6. CLI Usage — Rust Binary (`foretias`)
 
 ```bash
-# Build first:
-cd p2p && cargo build --release
+# Build first (the binary lands in the cargo target dir: $CARGO_TARGET_DIR, or
+# `cargo metadata --format-version 1 --no-deps` -> target_directory; p2p/target by default):
+cd p2p && cargo build --release -p foretias-server
 
-# Start server (daemon, stamps every chronon):
-target/release/foretias serve --addr 127.0.0.1:4001 --chronon_ns 60000000000
+# Start server (daemon, ticks every chronon; default chronon is 60 s):
+target/release/foretias serve --addr 127.0.0.1:4001 --chronon-ns 60000000000
 
-# Start server with persistence:
+# Start server with persistence (--persist-path is a DIRECTORY; the calendar is
+# saved as <dir>/<TBID_HEX>.json on every stamp and on Ctrl-C/SIGINT):
 target/release/foretias serve --addr 127.0.0.1:4001 --persist-path /tmp/cal
 
-# Start server in dormant mode (verify-only, loads persisted calendar):
-target/release/foretias serve --addr 127.0.0.1:4001 --start-dormant --persist-path /tmp/cal
+# Start server in dormant mode (verify-only). Here --persist-path is the saved
+# calendar FILE, not the directory:
+target/release/foretias serve --addr 127.0.0.1:4002 --start-dormant --persist-path /tmp/cal/<TBID_HEX>.json
 
-# Start server with P2P peers:
-target/release/foretias serve --addr 127.0.0.1:4001 --peer 127.0.0.1:4002 --mutually_attest_every_chronons 10
+# Start a P2P node: pinned libp2p listen address, plus --known-servers = the
+# libp2p host:port (another node's --p2p-listen port, NOT its RPC port):
+target/release/foretias serve --addr 127.0.0.1:4001 --p2p-listen /ip4/127.0.0.1/tcp/9901 \
+    --known-servers 127.0.0.1:9902 --mutually-attest-every-chronons 10
 
-# Stamp a message (sends to running server via Noise+JSON-RPC):
+# Static attestation peer (--peer host:port, repeatable; see CLI_SPECIFIED.md). Until
+# LOCAL_SWARM_ENABLEMENT R1/R4 land, --peer only attaches Communerd; no attestation traffic is sent:
+target/release/foretias serve --addr 127.0.0.1:4001 --peer 127.0.0.1:4002 --mutually-attest-every-chronons 10
+
+# Stamp a message (sends to running server via Noise+JSON-RPC; prints the stamp JSON):
 target/release/foretias stamp --message "hello world" --server 127.0.0.1:4001
 
-# Stamp from file:
+# Stamp from file, saving the stamp:
 target/release/foretias stamp --message-file myfile.txt --server 127.0.0.1:4001 --stamp-output stamp.json
 
-# Verify a stamp (server-side verification):
+# Verify a stamp (server-side verification; prints {"method": ..., "valid": true|false}):
 target/release/foretias verify --message "hello world" --foretis-file stamp.json --server 127.0.0.1:4001
 
-# Prove verification (fetch calendar slice, verify locally):
-target/release/foretias prove-verification --message "hello world" --foretis-file stamp.json --server 127.0.0.1:4001
+# Verify with proof (fetch calendar slice, verify locally; prints {"verified": ..., "calendar_records": [...], ...}):
+target/release/foretias verify-with-proof --message "hello world" --foretis-file stamp.json --server 127.0.0.1:4001
 
-# Inspect external attestations in a persisted calendar:
-target/release/foretias inspect-attestations --calendar /tmp/cal/calendar.json
+# Inspect external attestations in a persisted calendar file:
+target/release/foretias inspect-attestations --calendar /tmp/cal/<TBID_HEX>.json
 ```
 
 ### 7. CLI Usage — Python (backburnered)
