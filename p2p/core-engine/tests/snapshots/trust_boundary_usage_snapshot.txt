@@ -111,8 +111,7 @@ foretias-server | UnverifiedSignatureEnvelope | u8 | 1
 
 === TinmanSuite ===
 
-  (skipped: cargo rustdoc exited with error: error: toolchain 'nightly-x86_64-unknown-linux-gnu' is not installed
-)
+  (skipped: see test stdout for the reason)
 
 
 === TinmanSuite Cross-Tabulation ===
