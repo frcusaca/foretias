@@ -243,10 +243,18 @@ fn main() {
     let final_src = final_lines.join("\n");
 
     // Strip Copy/Clone from ForetiasPrivKey32 (secret key material must not be copied)
-    let final_src = final_src.replace(
-        "#[derive(Copy, Clone)]\npub struct ForetiasPrivKey32 {",
-        "pub struct ForetiasPrivKey32 {",
+    let copyable_privkey = "#[derive(Copy, Clone)]\npub struct ForetiasPrivKey32 {";
+    // Fail closed: the line-based post-processing above assumes bindgen's output was
+    // formatted by rustfmt. When bindgen cannot find rustfmt (e.g. a `cargo +nightly`
+    // build on a toolchain without the rustfmt component) it emits everything on one
+    // line, this strip silently misses, and ForetiasPrivKey32 would stay Copy/Clone.
+    // Refuse to write such bindings into the source tree.
+    assert!(
+        final_src.contains(copyable_privkey),
+        "bindgen output is not in the expected rustfmt layout (is rustfmt installed for \
+         this toolchain?); refusing to emit bindings where ForetiasPrivKey32 keeps Copy/Clone"
     );
+    let final_src = final_src.replace(copyable_privkey, "pub struct ForetiasPrivKey32 {");
 
     // Prepend allow attributes for FFI-imposed naming conventions
     let final_src = format!(
