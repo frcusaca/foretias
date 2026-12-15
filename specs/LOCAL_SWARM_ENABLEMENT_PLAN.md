@@ -46,11 +46,16 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
 - [ ] Verify work committed to `swarm-c-attest`; merge into `swarm-enablement`
 
 ## Stream D — Tooling + docs (owner files: `integration-tests/start_local_peers.py`, `HOWTO.md`, AGENTS.md CLI section, `specs/FORETIAS_HOWTO_SPEC.md`)
-- [ ] Create worktree `git worktree add -b swarm-d-tooling /yolo/foretias/.claude/worktrees/swarm-d-tooling_7316 swarm-enablement`
-- [ ] R7: binary discovery, shutdown on EOF/exception, unique stamp files, summary counts, SIGINT
-- [ ] R7: pinned `--p2p-listen` + libp2p `--known-servers`; `peers` via `foretias status` (after B)
-- [ ] R7: correct HOWTO.md + AGENTS.md CLI section against the built binary
-- [ ] Verify work committed to `swarm-d-tooling`; merge into `swarm-enablement`
+- [x] Create worktree `git worktree add -b swarm-d-tooling /yolo/foretias/.claude/worktrees/swarm-d-tooling_7316 swarm-enablement`
+      (2026-12-15 15:55)
+- [x] R7: binary discovery, shutdown on EOF/exception, unique stamp files, summary counts, SIGINT
+      (2026-12-15 15:55)
+- [x] R7: pinned `--p2p-listen` + libp2p `--known-servers`; `peers` via `foretias status` (after B)
+      (2026-12-15 15:55)
+- [x] R7: correct HOWTO.md + AGENTS.md CLI section against the built binary
+      (2026-12-15 15:55)
+- [x] Verify work committed to `swarm-d-tooling`; merge into `swarm-enablement`
+      (2026-12-15 15:55)
 
 ## Finalize
 - [ ] On `swarm-enablement`: `cargo fmt --check`, `cargo clippy --workspace --all-targets` (0 warnings),

@@ -203,7 +203,7 @@ foretias/                               # Repository root
 │   │   ├── Cargo.toml                  # foretias-server (depends on foretias-core, foretias-client, libp2p)
 │   │   ├── src/
 │   │   │   ├── lib.rs                  # Re-exports: server, communerd, calendar, calendar_store, metrics, probity
-│   │   │   ├── main.rs                 # CLI (Rust): "foretias" binary — serve/stamp/verify/prove-verification/inspect-attestations
+│   │   │   ├── main.rs                 # CLI (Rust): "foretias" binary — serve/stamp/verify/verify-with-proof/status/inspect-attestations
 │   │   │   ├── server/                 # TimeFamilyServer (stamp, verify, integrity_check, daemon, JSON-RPC, HTTP handlers)
 │   │   │   ├── communerd/              # P2P layer: Communerd tiers (Reader/Server/P2P), libp2p swarm, DHT, gossipsub, peer pool, mutual attestation
 │   │   │   ├── calendar/               # Calendar wrapper
