@@ -305,8 +305,14 @@ async fn swarm_loop(
                             }
                         };
                         let topic = heartbeat_topic(&namespace);
-                        if let Err(e) = swarm.behaviour_mut().gossip.publish(topic, bytes) {
-                            tracing::warn!("failed to publish heartbeat: {e}");
+                        match swarm.behaviour_mut().gossip.publish(topic, bytes) {
+                            Ok(_) => {}
+                            // Expected while no peer has joined the topic yet
+                            // (fires every heartbeat): DEBUG, not WARN (R6).
+                            Err(gossipsub::PublishError::NoPeersSubscribedToTopic) => {
+                                tracing::debug!("heartbeat not published: no peers subscribed yet");
+                            }
+                            Err(e) => tracing::warn!("failed to publish heartbeat: {e}"),
                         }
                     }
                     Some(SwarmCommand::PutRecord { key, record }) => {

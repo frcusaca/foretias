@@ -45,6 +45,25 @@ pub mod jsonrpc;
 
 pub use config::ForetiasServerConfig;
 
+/// Maximum number of foreign TBIDs this node mirrors.
+const MAX_MIRRORED_TBIDS: usize = 64;
+
+/// Directory for this node's MirrorStore (R6: per-peer, never shared).
+///
+/// With a persist directory the mirrors live beside the calendar under
+/// `<persist>/mirrors`; otherwise a per-TBID directory under the system temp
+/// dir keeps several local peers from colliding on one host.
+fn mirror_store_dir(persist_dir: Option<&std::path::Path>, tbid: &Tbid) -> std::path::PathBuf {
+    match persist_dir {
+        Some(dir) => dir.join("mirrors"),
+        None => {
+            let hex = tbid.to_hex();
+            let prefix = hex.get(..32).unwrap_or(&hex);
+            std::env::temp_dir().join(format!("foretias-mirrors-{prefix}"))
+        }
+    }
+}
+
 pub struct TimeFamilyServer {
     chronomatter: Arc<Chronomatter>,
     calendar: Arc<Calendar>,
@@ -108,10 +127,12 @@ impl TimeFamilyServer {
             CalendarStore::new(Arc::new(encrypted))
         });
 
+        let mirror_dir = mirror_store_dir(persist_path.as_deref(), &tbid);
+
         Ok(Self {
             chronomatter: Arc::new(cm),
             calendar,
-            mirror_store: MirrorStore::new("/tmp/foretias-mirrors", 64),
+            mirror_store: MirrorStore::new(mirror_dir, MAX_MIRRORED_TBIDS),
             calendar_store,
             communerd,
             listen_addr: listen_addr.to_string(),
@@ -143,10 +164,19 @@ impl TimeFamilyServer {
             CalendarStore::new(Arc::new(encrypted))
         };
 
+        // `path` names the persisted calendar; mirrors go beside it.
+        let calendar_path = std::path::Path::new(path);
+        let persist_dir = if calendar_path.is_dir() {
+            Some(calendar_path)
+        } else {
+            calendar_path.parent().filter(|p| !p.as_os_str().is_empty())
+        };
+        let mirror_dir = mirror_store_dir(persist_dir, &cm.tbid());
+
         Ok(Self {
             chronomatter: Arc::new(cm),
             calendar,
-            mirror_store: MirrorStore::new("/tmp/foretias-mirrors", 64),
+            mirror_store: MirrorStore::new(mirror_dir, MAX_MIRRORED_TBIDS),
             calendar_store: Some(calendar_store),
             communerd: None,
             listen_addr: listen_addr.to_string(),
@@ -337,8 +367,11 @@ impl TimeFamilyServer {
                                 .enable_time()
                                 .build()
                                 .expect("current_thread runtime");
+                            // Clean client disconnects return Ok; anything
+                            // else is a per-connection fault, not a server
+                            // fault, so it is a WARN (R6).
                             if let Err(e) = rt.block_on(handle_connection(server, stream)) {
-                                tracing::error!("connection error: {}", e);
+                                tracing::warn!("connection error: {}", e);
                             }
                         });
                     }
@@ -443,7 +476,11 @@ async fn handle_connection(
 
     loop {
         let ciphertext = match read_length_prefixed(&mut reader).await {
-            Ok(ct) => ct,
+            Ok(Frame::Message(ct)) => ct,
+            Ok(Frame::Closed) => {
+                tracing::debug!(component = "server", peer = %peer_addr.as_deref().unwrap_or("unknown"), "client disconnected");
+                return Ok(());
+            }
             Err(e) => {
                 tracing::warn!("read error: {}", e);
                 return Err(e);
@@ -497,18 +534,33 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn read_length_prefixed(
-    reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
-) -> Result<Vec<u8>, NodeError> {
+/// One read from a length-prefixed connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Frame {
+    /// A complete frame body.
+    Message(Vec<u8>),
+    /// The peer closed the connection at (or inside) the length prefix —
+    /// a normal client disconnect, not an error.
+    Closed,
+}
+
+async fn read_length_prefixed<R>(reader: &mut R) -> Result<Frame, NodeError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let mut len_buf = [0u8; 4];
-    tokio::io::AsyncReadExt::read_exact(reader, &mut len_buf).await?;
+    match tokio::io::AsyncReadExt::read_exact(reader, &mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Frame::Closed),
+        Err(e) => return Err(e.into()),
+    }
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_REQUEST_LINE_BYTES + 65535 {
         return Err(NodeError::Internal("oversized message".into()));
     }
     let mut buf = vec![0u8; len];
     tokio::io::AsyncReadExt::read_exact(reader, &mut buf).await?;
-    Ok(buf)
+    Ok(Frame::Message(buf))
 }
 
 async fn write_length_prefixed(
@@ -595,4 +647,59 @@ fn process_request(server: &TimeFamilyServer, line: &str) -> Result<JsonRpcRespo
     let req: serde_json::Value =
         serde_json::from_str(line).map_err(|e| NodeError::Internal(format!("JSON parse: {e}")))?;
     process_request_from_value(server, req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_dir_derives_from_persist_path() {
+        let tbid = Tbid::from_raw([0x01; 96]);
+        let a = mirror_store_dir(Some(std::path::Path::new("/data/peer-a")), &tbid);
+        let b = mirror_store_dir(Some(std::path::Path::new("/data/peer-b")), &tbid);
+        assert_eq!(a, std::path::Path::new("/data/peer-a/mirrors"));
+        assert_ne!(
+            a, b,
+            "peers with distinct persist paths must not share mirrors"
+        );
+    }
+
+    #[test]
+    fn mirror_dir_without_persist_path_is_per_tbid() {
+        let a = mirror_store_dir(None, &Tbid::from_raw([0x01; 96]));
+        let b = mirror_store_dir(None, &Tbid::from_raw([0x02; 96]));
+        assert_ne!(a, b, "peers without persist paths must not share mirrors");
+        assert!(a.starts_with(std::env::temp_dir()));
+        assert_ne!(a, std::path::Path::new("/tmp/foretias-mirrors"));
+    }
+
+    #[tokio::test]
+    async fn clean_eof_before_frame_is_a_disconnect_not_an_error() {
+        let mut empty: &[u8] = &[];
+        assert_eq!(
+            read_length_prefixed(&mut empty).await.unwrap(),
+            Frame::Closed
+        );
+        let mut partial_prefix: &[u8] = &[5, 0];
+        assert_eq!(
+            read_length_prefixed(&mut partial_prefix).await.unwrap(),
+            Frame::Closed
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_inside_frame_body_is_an_error() {
+        let mut truncated: &[u8] = &[4, 0, 0, 0, 1, 2];
+        assert!(read_length_prefixed(&mut truncated).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn complete_frame_is_returned() {
+        let mut framed: &[u8] = &[3, 0, 0, 0, 7, 8, 9];
+        assert_eq!(
+            read_length_prefixed(&mut framed).await.unwrap(),
+            Frame::Message(vec![7, 8, 9])
+        );
+    }
 }

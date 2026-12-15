@@ -120,7 +120,7 @@ impl AttestationScheduler {
     /// True when `chronon_number` is a scheduling point.
     pub fn is_due(&self, chronon_number: u64) -> bool {
         let every_n = self.every_n_chronons();
-        every_n != 0 && chronon_number % every_n == 0
+        every_n != 0 && chronon_number.is_multiple_of(every_n)
     }
 
     /// Decide whether tick `chronon_number` schedules an attestation and
