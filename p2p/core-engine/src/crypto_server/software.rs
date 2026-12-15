@@ -9,8 +9,8 @@ use chacha20poly1305::{
 use zeroize::Zeroizing;
 
 use super::{
-    CryptoServerCapabilities, ForetiasCurve, FrostOps, HashOps, IdentityOps, KexOps, ProofOps,
-    CryptoPublicKey, RngOps, SealOps, SealedBlob, SignOps, VerifyOps,
+    CryptoPublicKey, CryptoServerCapabilities, ForetiasCurve, FrostOps, HashOps, IdentityOps,
+    KexOps, ProofOps, RngOps, SealOps, SealedBlob, SignOps, VerifyOps,
 };
 use crate::core::bindings::*;
 use crate::core::identity::PrivKeyHandle;
