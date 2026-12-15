@@ -29,7 +29,6 @@ tracing-subscriber  = { version = "0.3", features = ["env-filter", "json"] }
 tracing-appender    = "0.2"
 parking_lot         = "0.12"
 dashmap             = "6"
-uuid                = { version = "1", features = ["v4", "serde"] }
 hex                 = "0.4"
 zeroize             = "1"
 rand                = "0.8"
@@ -49,3 +48,6 @@ bon  = "3.9"
 serde_json = "1"
 insta      = "1"
 
+
+[lints]
+workspace = true

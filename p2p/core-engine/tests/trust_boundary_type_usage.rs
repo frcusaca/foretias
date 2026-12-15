@@ -463,7 +463,10 @@ fn test_trust_boundary_snapshot() {
     let tinman_violations = verify_semantic_invariants(&tinman_usages);
     snapshot.push_str("\n\n");
     if let Some(e) = tinman_skipped {
-        snapshot.push_str(&format!("=== TinmanSuite ===\n\n  (skipped: {})\n", e));
+        // The skip reason depends on the machine (nightly missing, rustdoc JSON
+        // format_version drift, ...), so keep it out of the approved snapshot.
+        println!("TinmanSuite skipped: {e}");
+        snapshot.push_str("=== TinmanSuite ===\n\n  (skipped: see test stdout for the reason)\n");
     } else {
         snapshot.push_str(&format_tinman_suite(&tinman_usages, &tinman_violations));
     }
@@ -561,12 +564,15 @@ fn invoke_rustdoc_json(crate_path: &Path) -> Result<Crate, String> {
         return Err(format!("cargo rustdoc exited with error: {}", stderr));
     }
 
-    // Read the JSON from the generated file (not stdout)
-    // Cargo uses the workspace-level target dir, not the crate's own target dir
-    let json_path = crate_path
-        .parent()
-        .unwrap()
-        .join("target/doc/foretias_core.json");
+    // Read the JSON from the generated file (not stdout).
+    // Cargo writes it under CARGO_TARGET_DIR when set (resolved against the nested
+    // cargo's working directory, `crate_path`, if relative), otherwise under the
+    // workspace-level `target/`.
+    let target_dir = match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) => crate_path.join(dir),
+        None => crate_path.parent().unwrap().join("target"),
+    };
+    let json_path = target_dir.join("doc/foretias_core.json");
     let json_bytes = std::fs::read(&json_path).map_err(|e| {
         format!(
             "failed to read rustdoc JSON at {}: {}",

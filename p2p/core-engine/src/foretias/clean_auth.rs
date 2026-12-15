@@ -533,7 +533,9 @@ impl std::fmt::Display for CleanAuthParseError {
             CleanAuthParseError::TruncatedBytes => write!(f, "truncated bytes"),
             CleanAuthParseError::InvalidLength(msg) => write!(f, "invalid length: {msg}"),
             CleanAuthParseError::BadFormat(msg) => write!(f, "bad format: {msg}"),
-            CleanAuthParseError::UnknownAlgorithm(id) => write!(f, "unknown signature algorithm: {id}"),
+            CleanAuthParseError::UnknownAlgorithm(id) => {
+                write!(f, "unknown signature algorithm: {id}")
+            }
         }
     }
 }
@@ -672,11 +674,11 @@ impl UnverifiedSignatureEnvelope<ForetisRecord> {
         };
 
         // v2 format: must have "foretis" key
-        let foretis_val = obj
-            .get("foretis")
-            .ok_or_else(|| CleanAuthParseError::BadFormat("v2 envelope requires 'foretis' key".into()))?;
-        let foretis: ForetisRecord =
-            serde_json::from_value(foretis_val.clone()).map_err(CleanAuthParseError::InvalidJson)?;
+        let foretis_val = obj.get("foretis").ok_or_else(|| {
+            CleanAuthParseError::BadFormat("v2 envelope requires 'foretis' key".into())
+        })?;
+        let foretis: ForetisRecord = serde_json::from_value(foretis_val.clone())
+            .map_err(CleanAuthParseError::InvalidJson)?;
 
         let mut env = Self::from_parsed(foretis);
 
@@ -687,7 +689,9 @@ impl UnverifiedSignatureEnvelope<ForetisRecord> {
                     let algorithm = match obj.get("signature_algorithm").and_then(|v| v.as_str()) {
                         Some("SLH-DSA") => SigAlgorithm::DualKey,
                         Some("Ed25519") => SigAlgorithm::Ed25519,
-                        Some(other) => return Err(CleanAuthParseError::UnknownAlgorithm(other.to_string())),
+                        Some(other) => {
+                            return Err(CleanAuthParseError::UnknownAlgorithm(other.to_string()))
+                        }
                         None => {
                             return Err(CleanAuthParseError::BadFormat(
                                 "missing 'signature_algorithm' field".into(),

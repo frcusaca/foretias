@@ -2,7 +2,7 @@ INPUT:
 ```json
 {
   "description": "All sign/verify/gate call sites in the Rust workspace",
-  "source_root": "/home/hcbusy/webhash/foretias/p2p",
+  "source_root": "p2p",
   "test": "crypto_callsite_snapshot"
 }
 ```
@@ -30,28 +30,27 @@ core-engine/src/crypto_server/software.rs                        214  verify  fn
 core-engine/src/crypto_server/software.rs                        223  verify  fn verify_p256(
 core-engine/src/crypto_server/software.rs                        232  verify  fn verify_with(
 core-engine/src/crypto_server/software.rs                        246  verify  self.verify_ed25519(
-core-engine/src/foretias/clean_auth.rs                           104  gate    pub struct UnverifiedSignatureEnvelope<T> {
-core-engine/src/foretias/clean_auth.rs                           108  gate    pub type DontUse<T> = UnverifiedSignatureEnvelope<T>;
-core-engine/src/foretias/clean_auth.rs                           110  gate    impl<T> UnverifiedSignatureEnvelope<T> {
-core-engine/src/foretias/clean_auth.rs                           130  gate    impl<T: serde::de::DeserializeOwned> UnverifiedSignatureEnvelope<T> {
-core-engine/src/foretias/clean_auth.rs                           146  gate    impl<T> TrustedInner<T> for UnverifiedSignatureEnvelope<T> {
-core-engine/src/foretias/clean_auth.rs                           162  gate    impl<T> fmt::Debug for UnverifiedSignatureEnvelope<T> {
-core-engine/src/foretias/clean_auth.rs                           170  gate    impl<T: BaseRecord> UnverifiedSignatureEnvelope<T> {
-core-engine/src/foretias/clean_auth.rs                           218  verify  .verify_with(
-core-engine/src/foretias/clean_auth.rs                           337  gate    pub fn from_dual_verified(inner: T) -> Self {
-core-engine/src/foretias/clean_auth.rs                           587  gate    impl UnverifiedSignatureEnvelope<ChrononRecord> {
-core-engine/src/foretias/clean_auth.rs                           665  verify  self.verify(crypto, Some(prev))
-core-engine/src/foretias/clean_auth.rs                           673  verify  self.verify(crypto, None)
-core-engine/src/foretias/clean_auth.rs                           721  gate    impl UnverifiedSignatureEnvelope<ForetisRecord> {
-core-engine/src/foretias/clean_auth.rs                           855  verify  self.verify(crypto, record, content)
-core-engine/src/foretias/clean_auth.rs                           926  gate    impl UnverifiedSignatureEnvelope<EpochSnapshotRecord> {
-core-engine/src/foretias/clean_auth.rs                           971  verify  self.verify(crypto, committee_pubkeys, threshold)
-core-engine/src/foretias/clean_auth.rs                          1011  gate    impl UnverifiedSignatureEnvelope<FamilyRecord> {
-core-engine/src/foretias/clean_auth.rs                          1027  gate    Ok(CleanFullyAuthenticated::from_dual_verified(ca.into_inner()))
-core-engine/src/foretias/clean_auth.rs                          1237  gate    let _up: UnverifiedSignatureEnvelope<ChrononRecord> =
-core-engine/src/foretias/clean_auth.rs                          1257  gate    let ca: CleanAuthenticated<u32> = CleanAuthenticated::from_trusted(42u32);
-core-engine/src/foretias/clean_auth.rs                          1263  gate    let cfa: CleanFullyAuthenticated<u32> = CleanFullyAuthenticated::from_dual_verif
-core-engine/src/foretias/clean_auth.rs                          1270  gate    let cfa: CleanFullyAuthenticated<u32> = CleanFullyAuthenticated::from_dual_verif
+core-engine/src/foretias/clean_auth.rs                           106  gate    pub struct UnverifiedSignatureEnvelope<T> {
+core-engine/src/foretias/clean_auth.rs                           110  gate    pub type DontUse<T> = UnverifiedSignatureEnvelope<T>;
+core-engine/src/foretias/clean_auth.rs                           112  gate    impl<T> UnverifiedSignatureEnvelope<T> {
+core-engine/src/foretias/clean_auth.rs                           132  gate    impl<T: serde::de::DeserializeOwned> UnverifiedSignatureEnvelope<T> {
+core-engine/src/foretias/clean_auth.rs                           149  gate    impl<T> fmt::Debug for UnverifiedSignatureEnvelope<T> {
+core-engine/src/foretias/clean_auth.rs                           157  gate    impl<T: BaseRecord> UnverifiedSignatureEnvelope<T> {
+core-engine/src/foretias/clean_auth.rs                           205  verify  .verify_with(
+core-engine/src/foretias/clean_auth.rs                           309  gate    pub fn from_dual_verified(inner: T) -> Self {
+core-engine/src/foretias/clean_auth.rs                           549  gate    impl UnverifiedSignatureEnvelope<ChrononRecord> {
+core-engine/src/foretias/clean_auth.rs                           609  verify  self.verify(crypto, Some(prev))
+core-engine/src/foretias/clean_auth.rs                           617  verify  self.verify(crypto, None)
+core-engine/src/foretias/clean_auth.rs                           647  gate    impl UnverifiedSignatureEnvelope<ForetisRecord> {
+core-engine/src/foretias/clean_auth.rs                           773  verify  self.verify(crypto, record, content)
+core-engine/src/foretias/clean_auth.rs                           834  gate    impl UnverifiedSignatureEnvelope<EpochSnapshotRecord> {
+core-engine/src/foretias/clean_auth.rs                           865  verify  self.verify(crypto, committee_pubkeys, threshold)
+core-engine/src/foretias/clean_auth.rs                           891  gate    impl UnverifiedSignatureEnvelope<FamilyRecord> {
+core-engine/src/foretias/clean_auth.rs                           907  gate    Ok(CleanFullyAuthenticated::from_dual_verified(ca.into_inner()))
+core-engine/src/foretias/clean_auth.rs                          1117  gate    let _up: UnverifiedSignatureEnvelope<ChrononRecord> =
+core-engine/src/foretias/clean_auth.rs                          1137  gate    let ca: CleanAuthenticated<u32> = CleanAuthenticated::from_trusted(42u32);
+core-engine/src/foretias/clean_auth.rs                          1143  gate    let cfa: CleanFullyAuthenticated<u32> = CleanFullyAuthenticated::from_dual_verif
+core-engine/src/foretias/clean_auth.rs                          1150  gate    let cfa: CleanFullyAuthenticated<u32> = CleanFullyAuthenticated::from_dual_verif
 core-engine/src/foretias/family_record.rs                        115  verify  let valid = crypto.verify_ed25519(
 core-engine/src/foretias/tick.rs                                 397  sign    let signature = server.sign(&sig_input)?;
 core-engine/src/foretias/tick.rs                                 428  verify  Ok(server.verify_with(&rec.public_key, signature_algorithm, &sig_input, signatur
@@ -110,10 +109,10 @@ core-engine/src/probity/report.rs                                220  verify  .v
 core-engine/src/probity/report.rs                                240  gate    Ok(CleanFullyAuthenticated::from_dual_verified(
 core-engine/src/probity/report.rs                                314  sign    let sig = crypto.sign(&canonical).unwrap();
 core-engine/src/snapshot_signature.rs                            112  sign    let signature: Signature = signing_key.sign(content.as_bytes());
-foretias-client/src/foretias.rs                                  381  verify  let result = cm.verify(
-foretias-client/src/foretias.rs                                  707  verify  let verified = client.verify(content, &foretis, &sig, &alg).await.unwrap();
-foretias-client/src/foretias.rs                                  719  verify  .verify(b"tampered", &foretis, &sig, &alg)
-foretias-server/src/calendar/mod.rs                              230  sign    let sig = key.sign(foretis_bytes)?;
+foretias-client/src/foretias.rs                                  352  verify  let result = cm.verify(
+foretias-client/src/foretias.rs                                  672  verify  let verified = client.verify(content, &foretis, &sig, &alg).await.unwrap();
+foretias-client/src/foretias.rs                                  684  verify  .verify(b"tampered", &foretis, &sig, &alg)
+foretias-server/src/calendar/mod.rs                              229  sign    let sig = key.sign(foretis_bytes)?;
 foretias-server/src/calendar/task_queue.rs                       272  sign    match key.sign(data) {
 foretias-server/src/calendar_store/mod.rs                        149  gate    return Some(CleanAuthenticated::from_trusted(record));
 foretias-server/src/calendar_store/mod.rs                        199  gate    found.push((cn, CleanAuthenticated::from_trusted(record)));
@@ -166,11 +165,11 @@ foretias-server/src/communerd/communerdette.rs                  4494  sign    .s
 foretias-server/src/communerd/communerdette.rs                  4765  sign    .sign_with(
 foretias-server/src/communerd/communerdette.rs                  4846  sign    .sign_with(
 foretias-server/src/communerd/mod.rs                             348  verify  .verify_with(&pubkey[..32], "Ed25519", &canonical, &record.signature)
-foretias-server/src/communerd/mod.rs                             820  sign    if let Ok(sig) = crypto.sign(&hb.canonical()) {
-foretias-server/src/communerd/mod.rs                            1073  sign    if let Ok(sig) = crypto.sign(&report.canonical()) {
-foretias-server/src/communerd/mod.rs                            1164  sign    .sign(&canonical)
-foretias-server/src/communerd/mod.rs                            1262  sign    match crypto.sign(&canonical) {
-foretias-server/src/communerd/mod.rs                            1723  sign    .sign(&canonical)
+foretias-server/src/communerd/mod.rs                             815  sign    if let Ok(sig) = crypto.sign(&hb.canonical()) {
+foretias-server/src/communerd/mod.rs                            1068  sign    if let Ok(sig) = crypto.sign(&report.canonical()) {
+foretias-server/src/communerd/mod.rs                            1159  sign    .sign(&canonical)
+foretias-server/src/communerd/mod.rs                            1257  sign    match crypto.sign(&canonical) {
+foretias-server/src/communerd/mod.rs                            1716  sign    .sign(&canonical)
 foretias-server/src/communerd/p2p/tbid_handshake.rs               96  sign    .sign(&signed_payload)
 foretias-server/src/communerd/p2p/tbid_handshake.rs              124  verify  .verify_ed25519(
 foretias-server/src/communerd/p2p/tbid_handshake.rs              255  sign    let sig = crypto2.sign(&short_payload).expect("sign short payload");
@@ -180,18 +179,18 @@ foretias-server/src/probity/gossip_handler.rs                    150  verify  .v
 foretias-server/src/probity/gossip_handler.rs                    211  sign    let sig = crypto.sign(&canonical).unwrap();
 foretias-server/src/probity/gossip_handler.rs                    325  sign    let sig = crypto.sign(&canonical).unwrap();
 foretias-server/src/probity/gossip_handler.rs                    366  sign    let sig = crypto.sign(&canonical).unwrap();
-foretias-server/src/server/handlers.rs                           390  gate    unproc_foretis: &UnverifiedSignatureEnvelope<ForetisRecord>,
-foretias-server/src/server/handlers.rs                           498  sign    /// // SIGN(local-tbid, fast-key+slow-key)
-foretias-server/src/server/handlers.rs                           526  sign    let combined_sig = match server.sign_tbid_message(&msg) {
-foretias-server/src/server/handlers.rs                           556  sign    /// // SIGN(local-tbid, fast-key)
-foretias-server/src/server/handlers.rs                           577  sign    let combined_sig = match server.sign_tbid_message(&msg) {
-foretias-server/src/server/handlers.rs                           807  gate    ) -> Result<Vec<UnverifiedSignatureEnvelope<ChrononRecord>>, String> {
-foretias-server/src/server/handlers.rs                           826  gate    unprocessed: Vec<UnverifiedSignatureEnvelope<ChrononRecord>>,
-foretias-server/src/server/handlers.rs                           913  gate    ) -> Result<(String, u64, UnverifiedSignatureEnvelope<ChrononRecord>), String> {
-foretias-server/src/server/handlers.rs                           937  gate    unproc: UnverifiedSignatureEnvelope<ChrononRecord>,
-foretias-server/src/server/handlers.rs                          1265  gate    ) -> Result<(String, Vec<UnverifiedSignatureEnvelope<ChrononRecord>>), String> {
-foretias-server/src/server/handlers.rs                          1284  gate    let unprocessed: Result<Vec<UnverifiedSignatureEnvelope<ChrononRecord>>, _> = ra
-foretias-server/src/server/handlers.rs                          1301  gate    unprocessed: Vec<UnverifiedSignatureEnvelope<ChrononRecord>>,
+foretias-server/src/server/handlers.rs                           392  gate    unproc_foretis: &UnverifiedSignatureEnvelope<ForetisRecord>,
+foretias-server/src/server/handlers.rs                           500  sign    /// // SIGN(local-tbid, fast-key+slow-key)
+foretias-server/src/server/handlers.rs                           528  sign    let combined_sig = match server.sign_tbid_message(&msg) {
+foretias-server/src/server/handlers.rs                           558  sign    /// // SIGN(local-tbid, fast-key)
+foretias-server/src/server/handlers.rs                           579  sign    let combined_sig = match server.sign_tbid_message(&msg) {
+foretias-server/src/server/handlers.rs                           809  gate    ) -> Result<Vec<UnverifiedSignatureEnvelope<ChrononRecord>>, String> {
+foretias-server/src/server/handlers.rs                           828  gate    unprocessed: Vec<UnverifiedSignatureEnvelope<ChrononRecord>>,
+foretias-server/src/server/handlers.rs                           915  gate    ) -> Result<(String, u64, UnverifiedSignatureEnvelope<ChrononRecord>), String> {
+foretias-server/src/server/handlers.rs                           939  gate    unproc: UnverifiedSignatureEnvelope<ChrononRecord>,
+foretias-server/src/server/handlers.rs                          1267  gate    ) -> Result<(String, Vec<UnverifiedSignatureEnvelope<ChrononRecord>>), String> {
+foretias-server/src/server/handlers.rs                          1286  gate    let unprocessed: Result<Vec<UnverifiedSignatureEnvelope<ChrononRecord>>, _> = ra
+foretias-server/src/server/handlers.rs                          1303  gate    unprocessed: Vec<UnverifiedSignatureEnvelope<ChrononRecord>>,
 foretias-server/src/server/mod.rs                                195  sign    /// // SIGN(local-tbid, fast-key+slow-key)
 foretias-server/src/server/mod.rs                                196  sign    pub fn sign_tbid_message(
 foretias-server/src/server/mod.rs                                201  sign    self.chronomatter.sign_tbid_message(msg)
@@ -232,6 +231,6 @@ crypto_callsite_snapshot — update with UPDATE_SNAPSHOT=1 when adding new crypt
 ```
 SIGNATURES:
 Public key: 4193efbf702cde19fbae087ea53189f67e7768ebe888e0816e24a27282a5b030
-Input signature: XjHNYkZ6L7a87pFmkmHyBj39ofhWg0Gh2EmeGLitRFPtupEN6ZFsd0Nl+Sx3sbFTcEuWuPCDF+duRzvKVNFzAQ==
-Result signature: ou40jnoNuqZsO76+EjlZeww7KdsJ0zf/7Dxh0hMq34ykvvGhq82O5aEB/TQS8SjlLUT+/vqQtYZvjRd4A7SIDw==
-Comments signature: mVkq7uU0lRieidsU6+J+v/JB1FIT3LqGaCsj7un1Nbr81ZVRd1FRgL9oYVKdAJ/PVPH5hEBKu0uMTkvkn+i1Cw==
+Input signature: AOFo8IBZsYszN8IAmcKhaL+wt+056n3v0H8CmEWIDdL4FQOueQMsd4NHVNLxxc9Iyo+Aj96bARBAQ7nhZV9NAw==
+Result signature: DCoTr/H49yWJPAfYEB3FrDaV5sE7P+/Ajtf3CS1p8FBnr+SCjMC4j/7PPQxAM3nonrFGk9vVk5h0EZFpu8V0CQ==
+Comments signature: gsybEIQOAxPnfDlR5c0JIGxpHwsAZXYNSE/bCzlKA8i5WkmBr6eeSIULryBhl+vDetfTKc9xO4wBm8MyEjbCBg==

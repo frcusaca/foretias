@@ -641,10 +641,7 @@ impl Communerd {
         let cb = self.peer_change_cb.lock().clone();
         if let Some(cb) = cb {
             let peers = self.peer_pool.known_peers().await;
-            let core_peers: Vec<CorePeerAddr> = peers
-                .into_iter()
-                .map(CorePeerAddr::from)
-                .collect();
+            let core_peers: Vec<CorePeerAddr> = peers.into_iter().map(CorePeerAddr::from).collect();
             cb.on_peer_change(core_peers);
         }
     }

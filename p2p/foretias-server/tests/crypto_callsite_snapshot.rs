@@ -161,7 +161,9 @@ fn crypto_callsite_snapshot() {
     let input = serde_json::json!({
         "test": "crypto_callsite_snapshot",
         "description": "All sign/verify/gate call sites in the Rust workspace",
-        "source_root": ws_root.to_string_lossy(),
+        // Repo-relative (the scanned paths are relative to it) so the approved
+        // snapshot does not depend on where the checkout lives.
+        "source_root": "p2p",
     });
     let input_str = serde_json::to_string_pretty(&input).unwrap();
     let comments = "crypto_callsite_snapshot — update with UPDATE_SNAPSHOT=1 when adding new crypto call sites";
