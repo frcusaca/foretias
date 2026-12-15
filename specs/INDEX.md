@@ -1,7 +1,22 @@
 # Foretias — Open Work Index
 
-**Generated:** 2026-06-12 (updated)
+**Generated:** 2026-12-15 (refreshed; previous refresh 2026-06-18, alpha `74e0912`)
 **Purpose:** Single reference for all plans/specs with open tasks, organized by urgency and dependency order. Deferred and backburnered features at the end.
+
+---
+
+## Open TODOs for Human (index discrepancies found 2026-12-15)
+
+These were found while refreshing the index. Nothing was ticked or unticked to "fix" them; each needs a human decision.
+
+- [ ] TODO:human — `specs/CLIPPY_FIX_PLAN.md` is recorded COMPLETE (merged `086db4ba`) but has **205 unchecked / 25 checked** boxes. Confirm and tick with evidence, or reopen.
+- [ ] TODO:human — `specs/COMBINED_GROUP5_PLAN.md` is recorded COMPLETE but has **30 unchecked / 20 checked** boxes. Confirm and tick, or reopen.
+- [ ] TODO:human — `specs/RUST_COLLOQUIAL_AUDIT_PLAN.md`: Phase 1–3 work is committed (`8f7b998..c2c22ea`, 2026-06-11) but Items 1.1, 1.2, 1.3, 2.6, 2.8 remain unchecked; Item 2.10 is partly checked; Item 2.11 (`mod.rs` → path modules) is genuinely open (15 `mod.rs` files remain).
+- [ ] TODO:human — **TinmanSuite** (rustdoc-JSON semantic check in `core-engine/tests/trust_boundary_type_usage.rs`) has never actually run — blocked by rustdoc JSON format 61 vs pinned `rustdoc-types` 0.57 (expects format 57) and by the `core-engine/build.rs` fail-closed guard under nightly without rustfmt. The test prints "TinmanSuite skipped" and passes. (Group 2's "trust_boundary_type_usage test passes" therefore covers only the syn-based half.)
+- [ ] TODO:human — C11 `p2p/core/tests/test_pqc_bounds.c` never includes `<oqs/oqs.h>`, so the `OQS_ENABLE_SIG_*` macros are never defined and its 3 cases always print SKIP.
+- [ ] TODO:human — Redundancy Elimination Phase 13 ticks "Document accessor naming convention in `rust_instructions.md`", but `rust_instructions.md` contains no such section; and N7 asked for `MirrorDispatcher::known_peers()` → `get_known_peers()`, which the code does not have (Phase 13 instead renamed `get_peers()` → `known_peers()`). Decide which naming is intended and document it.
+- [ ] TODO:human — `rust_instructions.md` § Project baseline says all crates are on edition 2024; all three `Cargo.toml` and `rustfmt.toml` say `2021` (see `rust_language_development_upkeep.md` UPK-2).
+- [ ] TODO:human — `REDUNDANCY_ELIMINATION_SPEC.md` M4 (`P2PNodeConfig` hierarchy) and M9 (error architecture) @Agent replies await LGTM. M9 now carries an `(@Human, … LGTM to resolve?)` pointer to `ERROR_ARCHITECTURE_SPEC.md`; M4 is about config and no spec carries it yet.
 
 ---
 
@@ -14,6 +29,22 @@
 ---
 
 ## TIER 1 — URGENT (active work, immediate blockers)
+
+### 0. Local Swarm Enablement — **ACTIVE**
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| `specs/LOCAL_SWARM_ENABLEMENT_PLAN.md` | — | — | **IN PROGRESS** (2026-12-15) — Streams A–D running in parallel worktrees |
+| `specs/LOCAL_SWARM_ENABLEMENT_SPEC.md` | — | — | Spec (paired), approved 2026-12-15 |
+
+> Both files live on branch `swarm-enablement` (commit `f31a1e3`) and are **not yet on alpha**; open/done counts are tracked there.
+
+**Dependencies:** Gate Repair (merged).
+**Blocks:** Redundancy Phase 14 (after Stream B), Calendar Refactoring, Error Architecture implementation.
+
+**Description:** Make a multi-process local swarm of `foretias serve` processes discover each other, mutually attest, and cross-verify. Streams: **A** discovery (Communerd attachment, DHT self-registration), **B** verify path (`handlers.rs` nested `block_on` removal, cross-node verify, `foretias status`), **C** attestation wiring (production `WorkerContext` gets Communerd + Chronomatter; `DoChrononAttestation` scheduled every `every_n_chronons`), **D** tooling/docs. Acceptance: `foretias-server/tests/swarm_cli.rs` (multi-process, ignored by default). Its Finalize step also edits this INDEX.md (expect a merge conflict with the 2026-12-15 refresh; keep both).
+
+---
 
 ### 1. POST7 Audit & Cleanup
 
@@ -69,7 +100,7 @@
 
 | File | Open | Done | Status |
 |------|------|------|--------|
-| `specs/COMBINED_GROUP4_PLAN.md` | 3 | 118 | **COMPLETE** — 3 items deferred (see below) |
+| `specs/COMBINED_GROUP4_PLAN.md` | 3 | 118 | **COMPLETE in handlers; NOT wired in production** — 3 items deferred (see below); Stream 4d production wiring via LOCAL_SWARM_ENABLEMENT |
 | `specs/COMBINED_GROUP4_SPEC.md` | — | — | Spec (paired, revised) |
 | `specs/CALENDAR_ACTIVE_MIRRORING_PLAN.md` | 18 | 0 | **DEPRECATED** → superseded by Group 4 |
 | `specs/CALENDAR_PROOF_OF_STORAGE_PLAN.md` | 26 | 0 | **DEPRECATED** → superseded by Group 4 |
@@ -83,7 +114,7 @@
 - **4a:** ✅ Libp2p unit tests
 - **4b:** ✅ Calendar Active Mirroring (4b.1-4b.5 merged, StartStream placeholder deferred)
 - **4c:** ✅ Calendar Proof of Storage (C11 merkle, FFI, CalendarBlock, prove_storage, handlers, probity, integration tests)
-- **4d:** ✅ GNF/FB Mutual Attestation (DoChronon/DoEpochAttestation, stamp_my_chronon/block, FB verification, integration tests)
+- **4d:** ⚠️ GNF/FB Mutual Attestation — **implemented in handlers; production wiring via LOCAL_SWARM_ENABLEMENT.** Correction 2026-12-15: production `serve` never schedules mutual attestation (`every_n_chronons` is read only by the startup banner) and never wires Communerd/Chronomatter into the worker pool (`start_default_pool_with_dispatcher` passes `None, None`, `calendar/task_queue.rs:1046`), so the handlers only ever ran in tests. Toppoli does not exercise the CLI `serve` path.
 - **4e:** ✅ Chronon Retrieval + FB Verification (get_chronon/chain, VerifyFbRecorded, integration tests)
 - **Calendar signing key:** ✅ Calendar now owns its own Ed25519 signing key (per AGENTS.md signing boundary)
 
@@ -128,7 +159,7 @@
 
 | File | Open | Done | Status |
 |------|------|------|--------|
-| `specs/COMBINED_GROUP5_PLAN.md` | 0 | 50 | **COMPLETE** — g5-c closed (mTLS not needed) |
+| `specs/COMBINED_GROUP5_PLAN.md` | 30 | 20 | **Recorded COMPLETE** — g5-c closed (mTLS not needed). ⚠️ Plan file has 30 unchecked boxes (TODO:human, see top) |
 
 **Status:**
 - g5-b (crash recovery): ✅ merged
@@ -164,13 +195,67 @@
 
 | File | Open | Done | Status |
 |------|------|------|--------|
-| `specs/REDUNDANCY_ELIMINATION_PLAN.md` | 4 | 13 | **IN PROGRESS** — Phases 1-13 complete on `redundancy-elimination` branch; Phase 14 (JSON-RPC helpers) deferred; Phases 15-17 (specs) pending |
-| `specs/REDUNDANCY_ELIMINATION_SPEC.md` | — | — | Spec (paired, with @Human responses) |
+| `specs/REDUNDANCY_ELIMINATION_PLAN.md` | 4 | 75 | **NEARLY COMPLETE** — Phases 1–13 merged on alpha (code verified 2026-12-15: e.g. `delegate_field_accessors!`, server `MirrorStore` copy gone, `From<transport::PeerAddr>`); Phases 15–17 done 2026-12-15 on branch `redundancy-docs`; **Phase 14 (JSON-RPC param helpers) queued after Local Swarm Enablement Stream B** (both rewrite `server/handlers.rs`) |
+| `specs/REDUNDANCY_ELIMINATION_SPEC.md` | — | — | Spec (paired, with @Human responses; M4 and M9 @Agent replies await LGTM) |
 
-**Dependencies:** None (Group 7 + Group 4 complete)
-**Blocks:** Nothing critical
+**Dependencies:** Phase 14 → Local Swarm Enablement Stream B merged.
+**Blocks:** Nothing critical.
+
+**Spun-out Majors (Phases 15–16):** `CALENDAR_REFACTORING_SPEC/PLAN.md`, `ERROR_ARCHITECTURE_SPEC/PLAN.md` (see TIER 4 below). Phase 17 created `rust_language_development_upkeep.md` (repo root).
 
 **Description:** Comprehensive code review found 37 redundancy findings (11 naming, 12 mechanism, 14 code) totaling ~1,470 estimated duplicated lines. Highest-impact: MirrorStore deletion (~276 lines), PQC signing macro (~190 lines), clean_auth accessor macro (~184 lines), PublicKeyBytes/SignatureBytes macro (~130 lines). Includes a bug vector: divergent default values across config files.
+
+---
+
+### 8a. Calendar Refactoring (from Redundancy N1, N3, N4, N5, N6)
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| `specs/CALENDAR_REFACTORING_SPEC.md` | — | — | **SPECIFIED** 2026-12-15 |
+| `specs/CALENDAR_REFACTORING_PLAN.md` | 53 | 2 | **QUEUED** — gated on Local Swarm Enablement merge, Error Architecture EA-3, human answers Q1–Q5; mirror phases also gated on AGENTS.md Group 4 deferral |
+
+**Description:** 5-component Calendar (Calendar API, Storage API, `CalendarService` implementation receiving `CommunerdLine`/`TbidLine`, storage and executor handles; in-memory storage in core-engine; file-system storage in foretias-server). Also `TbidRecord`, MirrorStore consolidation, ProbityStore extraction behind a `ProbityScores` trait, `MirrorDispatcher` → TBID-keyed lines (removes `PeerAddr` from Calendar and the `Arc<Communerd>` in `WorkerContext`).
+
+### 8b. Error Architecture (from Redundancy M6, M9)
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| `specs/ERROR_ARCHITECTURE_SPEC.md` | — | — | **SPECIFIED** 2026-12-15 |
+| `specs/ERROR_ARCHITECTURE_PLAN.md` | 39 | 2 | **QUEUED** — gated on Local Swarm Enablement merge and human answers Q1–Q4; Phase EA-3 unblocks Calendar Refactoring |
+
+**Description:** Acyclic, layer-following error wrap graph; `PtPError → TransportError → ForetiasError` cause chain via a boxed `#[source]` on core `TransportError`; `NodeError → CoreError` rename with deprecated alias; `Clock` variant; `CalendarError`/`ChronomatterError`/`StorageError`/`LineError`; removal of 8 unused `NodeError` variants; triage of 21 `now_ns().unwrap_or(0)` sites.
+
+---
+
+### 8c. Rust Colloquial Safety & Idiom Audit
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| `specs/RUST_COLLOQUIAL_AUDIT_PLAN.md` | 139 | 48 | **Phases 1–3 largely done** (commits `8f7b998..c2c22ea`, 2026-06-11); **Phase 4 open** (investigation / user discussion: Miri, edition 2024 survey, fuzz/property gaps, `parking_lot` vs `tokio::sync`, Toppoli coverage, cargo audit/deny, `from_trusted()` design review) |
+| `specs/RUST_COLLOQUIAL_AUDIT_SPEC.md` | — | — | Spec (paired) |
+
+**Discrepancy:** checkbox state lags the commits (see TODO:human at top). Item 2.11 (`mod.rs` → path-based modules) is genuinely not done. Boxes were deliberately not bulk-ticked.
+
+---
+
+### 8d. Protocol Authoring Research
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| `specs/PROTOCOL_AUTHORING_RESEARCH_SPEC_PLAN.md` | 1 | 0 | **PROPOSED** — human answered questions inline 2026-05-27 (`938ff10`); awaiting go-ahead to start Phase 0/1 |
+
+**Description:** Research project (no production code): survey how successful protocol corpora are written (Bitcoin/Ethereum, TLS/QUIC, USB, Bluetooth, …) to recommend the style and document family for a future Foretias Protocol corpus.
+
+---
+
+### 8e. Pure Rust Migration
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| `specs/PURE_RUST_MIGRATION_SPEC.md` | — | — | **PLANNING / DRAFT** — being drafted on branch `pure-rust-plan`; not on alpha |
+| `specs/PURE_RUST_MIGRATION_PLAN.md` | — | — | **PLANNING / DRAFT** |
+
+**Description:** Retire the C11 core and libsodium/OpenSSL/liboqs in favor of a pure-Rust workspace, after deduplication (Redundancy Elimination) settles the crypto surface. Interacts with `rust_language_development_upkeep.md` UPK-3 (`pq_signing_suite!` FFI macros).
 
 ---
 
@@ -226,7 +311,7 @@
 
 | File | Open | Done | Status |
 |------|------|------|--------|
-| `specs/CLIPPY_FIX_PLAN.md` | 0 | ~120 | **COMPLETE** — all waves done, merged to alpha |
+| `specs/CLIPPY_FIX_PLAN.md` | 205 | 25 | **Recorded COMPLETE** — all waves done, merged to alpha. ⚠️ Plan file has 205 unchecked boxes (TODO:human, see top) |
 | `specs/CLIPPY_FIX_SPEC.md` | — | — | Spec (paired) |
 
 **Completed 2026-06-04:**
@@ -282,8 +367,18 @@
 **Verified 2026-06-02:**
 - ✅ No safety-related TODOs/FIXMEs/HACKs in production code
 - ✅ All workspace tests pass (0 failures)
-- ✅ trust_boundary_type_usage test passes
+- ✅ trust_boundary_type_usage test passes (⚠️ 2026-12-15: its TinmanSuite half has never run — see TODO:human at top)
 - ✅ No regressions in CI gates
+
+---
+
+### 13a. Gate Repair (toolchain 1.100 drift)
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| (no spec/plan pair — tracked in commits) | 0 | — | **COMPLETE** — merged to alpha 2026-12-15 (`74e0912`) |
+
+**Delivered:** test harness honours `CARGO_TARGET_DIR` (`CARGO_BIN_EXE` test paths); `build.rs` fails closed on unformatted bindgen output and rustfmt skips generated bindings; 11 unused dependencies removed (including the `oqs` crate); workspace lints inherited by every crate; clippy gate (lint inheritance, unreachable derive, dead field); machine-independent snapshot content, snapshots re-approved by the human 2026-12-15. Result: 639 pass / 0 fail / 18 ignored, clippy 0 warnings, fmt clean, C11 ctest 1/1.
 
 ---
 
@@ -411,31 +506,17 @@ These features are explicitly out of active scope. They remain as specifications
 |------|--------|
 | `specs/CODE_QUALITY_TOOLING_SPEC.md` | **BACKBURNERED** |
 
-### Calendar Refactoring (from Redundancy Elimination N1, N3, N4, N5, N6)
+### Calendar Refactoring / Error Architecture
+
+Moved to TIER 4 (§8a, §8b) — specified 2026-12-15 by Redundancy Elimination Phases 15–16; queued, not deferred.
+
+### fn_delegation Feature Tracking (continuing task)
 
 | File | Status |
 |------|--------|
-| `specs/CALENDAR_REFACTORING_SPEC.md` | **TO BE CREATED** — Phase 15 of Redundancy Elimination |
-| `specs/CALENDAR_REFACTORING_PLAN.md` | **TO BE CREATED** |
+| `rust_language_development_upkeep.md` (repo root) | **LIVING DOC** — created 2026-12-15 (Redundancy Elimination Phase 17); item UPK-1 |
 
-**Description:** 5-component Calendar architecture (Calendar API, Storage API, API implementation, in-memory storage, file-system storage). Also includes TBIDRecord, MirrorStore consolidation, ProbityStore extraction, MirrorDispatcher refactoring.
-
-### Error Architecture (from Redundancy Elimination M6, M9)
-
-| File | Status |
-|------|--------|
-| `specs/ERROR_ARCHITECTURE_SPEC.md` | **TO BE CREATED** — Phase 16 of Redundancy Elimination |
-| `specs/ERROR_ARCHITECTURE_PLAN.md` | **TO BE CREATED** |
-
-**Description:** Nested error cause chains (PtPError → TransportError → ForetiasError), NodeError rename evaluation, Clock variant addition, recursive wrapping guidelines.
-
-### fn_delegation Feature Tracking
-
-| File | Status |
-|------|--------|
-| `rust_language_development_upkeep.md` | **TO BE CREATED** — Phase 17 of Redundancy Elimination |
-
-**Description:** Track `#![feature(fn_delegation)]` nightly feature stabilization. Current approach uses `macro_rules!` for passthrough accessors on trust-boundary wrappers. Evaluate migration when stable.
+**Description:** Track `#![feature(fn_delegation)]` (tracking issue [rust-lang/rust#118212](https://github.com/rust-lang/rust/issues/118212), RFC rust-lang/rfcs#3530 open; nightly-only as of 2026-12-15). Current approach: `macro_rules! delegate_field_accessors` (`core-engine/src/foretias/clean_auth.rs:86`) for passthrough accessors on trust-boundary wrappers. Evaluate migration when stable against the file's switch criteria (correctness → readability → efficiency). Review every stable release / quarterly. The same file tracks UPK-2 (edition 2024) and UPK-3 (duplicate `pq_signing_suite!`).
 
 ---
 
@@ -448,16 +529,24 @@ Group 2 (pre-flight)
             └── Group 3 (P2P features) ─────────┤
                  └── Group 7 (Communerdette) ◄──┘  [COMPLETE ✅]
                       │
-                      ├──► Group 4 (Mirror + PoS + GNF/FB) [COMPLETE ✅]
+                      ├──► Group 4 (Mirror + PoS + GNF/FB) [COMPLETE in handlers]
                       │    ├── Stream 4a: Libp2p unit tests ✅
-                      │    ├── Stream 4b: Active Mirroring ✅
+                      │    ├── Stream 4b: Active Mirroring ✅ (4b.4c StartStream, 4b.6 deferred)
                       │    ├── Stream 4c: Proof of Storage ✅
-                      │    ├── Stream 4d: GNF/FB Mutual Attestation ✅
+                      │    ├── Stream 4d: GNF/FB Mutual Attestation ⚠️ handlers only → LOCAL_SWARM_ENABLEMENT
                       │    └── Stream 4e: Chronon Retrieval + FB Verification ✅
                       │
                       ├──► POST7 Audit & Cleanup [COMPLETE ✅]
                       │
-                      └──► Redundancy Elimination [READY — 14 phases]
+                      └──► Redundancy Elimination [Phases 1–13 ✅ alpha; 15–17 ✅; 14 queued]
+                                │
+Gate Repair (toolchain 1.100) [COMPLETE ✅ 74e0912]
+  └──► Local Swarm Enablement [ACTIVE — Streams A–D]
+         ├── Stream B ──► Redundancy Phase 14 (JSON-RPC helpers; both rewrite handlers.rs)
+         └── merge ────► Error Architecture ── EA-3 ──► Calendar Refactoring
+                                                        (mirror phases also gated on AGENTS.md Group 4 deferral)
+
+Redundancy Elimination (dedup) ──► Pure Rust Migration [PLANNING]
 ```
 
 ---
@@ -466,7 +555,12 @@ Group 2 (pre-flight)
 
 | Priority | Item | Action |
 |----------|------|--------|
-| **1** | Redundancy Elimination | 14 phases, 37 findings — spec+plan written, ready to execute |
-| **2** | Group 4 StartStream | Implement live calendar streaming to mirrors (deferred — Phase 4b.4c) |
-| **3** | Peering v1 | 8 items blocked on bindings reintroduction |
-| **4** | Code Quality Tooling Phase 7 | 15 deferred test implementation items |
+| **1** | Local Swarm Enablement | Finish Streams A–D on `swarm-enablement`; `swarm_cli.rs` acceptance test; merge to alpha |
+| **2** | Redundancy Elimination Phase 14 | JSON-RPC param helpers + error-return unification in `handlers.rs`, after Swarm Stream B merges |
+| **3** | Pure Rust Migration | Finish planning (spec + plan on `pure-rust-plan`), human review |
+| **4** | Calendar Refactoring / Error Architecture | Implement per their plans after Swarm merges; Error Architecture EA-3 first; human answers open questions |
+| **5** | Index TODOs for human | Resolve the discrepancies listed at the top (Clippy Fix / Group 5 boxes, Colloquial Audit boxes, TinmanSuite, `test_pqc_bounds.c`, naming convention, edition) |
+| **6** | Group 4 StartStream | Live calendar streaming to mirrors (deferred — Phase 4b.4c; AGENTS.md deferral) |
+| **7** | Peering v1 | 8 items blocked on bindings reintroduction |
+| **8** | Code Quality Tooling Phase 7 | 15 deferred test implementation items |
+| — | Protocol Authoring Research | Awaiting human go-ahead |

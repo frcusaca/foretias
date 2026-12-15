@@ -5,6 +5,8 @@
 **Branch:** `redundancy-elimination`
 **Worktree:** `${HOME}/tmp/foretias-worktrees/REDUNDANCY_ELIMINATION_PLAN_4821`
 
+> **2026-12-15:** Phases 1–13 are merged on alpha. Phases 15–17 (docs only) were done on branch `redundancy-docs` in `/yolo/foretias/.claude/worktrees/redundancy-docs` — the organization slot policy (`/etc/claude-code/CLAUDE.md`) requires worktrees under `/yolo/foretias/.claude/worktrees/<name>`, overriding the AGENTS.md `${HOME}/tmp` path. Phase 14 remains open.
+
 ---
 
 ## Worktree Lifecycle
@@ -404,6 +406,8 @@ Virtually every integration test calls `get_tbid()`. Top files:
 
 ## Phase 14: Defer — JSON-RPC param extraction
 
+**Status (2026-12-15):** queued after Local Swarm Enablement Stream B (both rewrite `server/handlers.rs`). Error-return unification here is shared with `ERROR_ARCHITECTURE_SPEC.md` R9 (JSON-RPC mapping).
+
 **Risk:** LOW | **Occurrence count:** 54 `params.get()` calls | **Files changed:** 1
 
 ### Steps
@@ -471,7 +475,8 @@ Two error-return styles exist in handlers.rs: `resp_error(server, id, code, msg)
 
 ## Phase 17: fn_delegation tracking task
 
-- [ ] Add entry to `specs/INDEX.md` under Tier 5 (Deferred): `fn_delegation` nightly feature tracking
+- [x] Add entry to `specs/INDEX.md` under Tier 5 (Deferred): `fn_delegation` nightly feature tracking
+      (2026-12-15 15:36)
 - [x] Add section to `rust_language_development_upkeep.md` documenting: (created at repo root; item UPK-1)
       (2026-12-15 15:35)
   - Current approach: `macro_rules!` for passthrough accessors (stable Rust)
