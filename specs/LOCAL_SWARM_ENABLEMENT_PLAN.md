@@ -16,18 +16,27 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
 ## Stream 0 — Integration branch + acceptance test (first)
 - [x] Create worktree `git worktree add -b swarm-enablement /yolo/foretias/.claude/worktrees/LOCAL_SWARM_ENABLEMENT_PLAN_7316 alpha`
       (2026-12-15 15:23)
-- [ ] Write `foretias-server/tests/swarm_cli.rs` per spec §3 (ignored by default), observe it FAIL on
+- [x] Write `foretias-server/tests/swarm_cli.rs` per spec §3 (ignored by default), observe it FAIL on
+      (2026-12-15 16:24)
       discovery; commit the failing test (ignored) with the observed failure recorded here.
 
 ## Stream A — Discovery (owner files: `main.rs` cmd_serve/setup_p2p, `communerd/mod.rs` registration, `communerd/p2p/swarm.rs`)
-- [ ] Create worktree `git worktree add -b swarm-a-discovery /yolo/foretias/.claude/worktrees/swarm-a-discovery_7316 swarm-enablement`
-- [ ] R1: attach Communerd on any P2P intent (tests first)
-- [ ] R2: share/update local multiaddr on `ListenReady`; bounded wait before registration; retry w/ backoff
-- [ ] R2: replace `.ok()` on bootstrap/registration with WARN logging of cause
-- [ ] R3: `--known-servers` help text = libp2p host:port
-- [ ] R6: SIGTERM persists calendar; honor `--max-discovered-peers`
-- [ ] Acceptance test steps 1–2 pass
-- [ ] Verify work committed to `swarm-a-discovery`; merge into `swarm-enablement`
+- [x] Create worktree `git worktree add -b swarm-a-discovery /yolo/foretias/.claude/worktrees/swarm-a-discovery_7316 swarm-enablement`
+      (2026-12-15 16:24)
+- [x] R1: attach Communerd on any P2P intent (tests first)
+      (2026-12-15 16:24)
+- [x] R2: share/update local multiaddr on `ListenReady`; bounded wait before registration; retry w/ backoff
+      (2026-12-15 16:24)
+- [x] R2: replace `.ok()` on bootstrap/registration with WARN logging of cause
+      (2026-12-15 16:24)
+- [x] R3: `--known-servers` help text = libp2p host:port
+      (2026-12-15 16:24)
+- [x] R6: SIGTERM persists calendar; honor `--max-discovered-peers`
+      (2026-12-15 16:24)
+- [x] Acceptance test steps 1–2 pass
+      (2026-12-15 16:24)
+- [x] Verify work committed to `swarm-a-discovery`; merge into `swarm-enablement`
+      (2026-12-15 16:24)
 
 ## Stream B — Verify path (owner files: `server/handlers.rs` verify/route_stamp/status, `foretias-client/src/foretias.rs`, new `status` subcommand fn in `main.rs`)
 - [x] Create worktree `git worktree add -b swarm-b-verify /yolo/foretias/.claude/worktrees/swarm-b-verify_7316 swarm-enablement`
@@ -80,6 +89,14 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
 - [ ] R8: KAT-style failing tests first; restore genesis verification for `tb_version >= 1`; report/fix `tb_version == 0` binding
 - [ ] R9: determine stamp/tick semantics; fix attestation fetch to use the producing record
 - [ ] Verify work committed to `swarm-e-genesis`; merge into `swarm-enablement`
+
+## Stream F — Follow-ups found while merging A–D (owner: coordinator assigns)
+- [ ] `inspect-attestations` (main.rs): verify each attestation's signature against `attester_tick_record().public_key` + TBID match, not the local tick key/JSON (Stream A finding; field from Stream C now merged)
+- [ ] `foretias status`: expose discovered TBIDs (read-only) and switch `swarm_cli.rs` stage (a) from log scraping to it
+- [ ] `toppoli_l3_stamp` must assert the stamp result (passes on failure today — Stream B finding)
+- [ ] C's attestation path: `task_queue.rs` `get_calendar_slice(u64::MAX, 1)` → line method sending `latest: true` (Stream B finding)
+- [ ] Dormant mode: no TBID signing key → can never DHT-register (WARN every round); `--persist-path` file-vs-dir confusion; dormant shutdown likely saves nothing; dormant prints a fresh TBID/TBN (Streams A, D findings)
+- [ ] Un-ignore acceptance stages (b)/(c) and `scheduled_attestation_records_external_attestation` once D1 is decided and implemented
 
 ## Finalize
 - [ ] On `swarm-enablement`: `cargo fmt --check`, `cargo clippy --workspace --all-targets` (0 warnings),

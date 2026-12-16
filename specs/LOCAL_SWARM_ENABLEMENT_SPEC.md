@@ -152,3 +152,14 @@ last-writer-wins redesign (record as a finding if observed), bindings.
   failures; new `ForetiasError::ProofUnavailable`.
 - **D6 — Single FIFO task queue (Stream C):** attestation and mirror tasks share one queue (no priority ordering);
   attestation is skipped (not queued) when its concurrency cap is hit.
+- **D7 — DHT registration signer (Stream A):** `PeerRegistrationRecord`s were signed with Communerd's random key and so
+  always failed `validate_peer_registration` (which verifies against the claimed TBID's Ed25519 half). Chronomatter
+  (the TBID owner) now signs them with the Ed25519 half of its TBID signature (first 64 bytes). Consistent with
+  `rust_instructions.md` and the signing boundary; conflicts with the `SAFETY.md` key table that lists a Communerd
+  "DHT registration key". Alternatives: give Communerd its own TBID (§19.2–19.4 model, larger), or unsigned records
+  (rejected).
+- **D8 — Shared `/foretias/{ns}/peers/v1` key is last-writer-wins (Stream A):** discovery is incomplete (3 peers: not
+  full mesh within 60 s; 10 peers: each found 1–6 of 9). Mitigated (lookup before publish); redesign (per-peer keys or
+  provider records) needs a decision.
+- **D9 — Kademlia forced to server mode; registration retries never stop (capped 30 s backoff, re-publish 60 s,
+  lookup 15 s) (Stream A).**
