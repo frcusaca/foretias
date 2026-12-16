@@ -635,6 +635,13 @@ impl UnverifiedSignatureEnvelope<ChrononRecord> {
     ) -> Result<CleanAuthenticated<ChrononRecord>, CleanAuthError> {
         match prev {
             Some(prev) => {
+                // A link must move forward within one TBID's chain; otherwise a
+                // replayed predecessor (e.g. [genesis, genesis]) would chain to itself.
+                if self.inner.chronon_number <= prev.inner.chronon_number
+                    || self.inner.tbid != prev.inner.tbid
+                {
+                    return Err(CleanAuthError::ChainBreak);
+                }
                 let valid =
                     verify_pair(crypto, &prev.inner.tbid.to_hex(), &prev.inner, &self.inner)
                         .map_err(CleanAuthError::Crypto)?;
@@ -1602,6 +1609,68 @@ mod genesis_gate_tests {
         assert_rejected(record, GenesisRejection::PublicKeyLength { len: 31 });
         let record = tamper(|r| r.public_key = Vec::new().into());
         assert_rejected(record, GenesisRejection::PublicKeyLength { len: 0 });
+    }
+
+    #[test]
+    fn hostile_signature_algorithm_is_rejected_without_panicking() {
+        let ids = [
+            "Ed25519",
+            "SPHINCS+-SHA2-128s-simple",
+            "Dilithium3",
+            "SPHINCS+-SHA2-256f-simple",
+            "SLH-DSA",
+            "",
+            "garbage",
+        ];
+        for id in ids {
+            let record = tamper(|r| r.signature_algorithm = id.to_string());
+            let result = std::panic::catch_unwind(|| gate(record));
+            let Ok(result) = result else {
+                panic!("signature_algorithm {id:?} panicked the genesis gate");
+            };
+            if id == "Ed25519" {
+                assert!(result.is_ok());
+            } else {
+                assert!(
+                    result.is_err(),
+                    "signature_algorithm {id:?} must be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_mid_chain_lengths_are_rejected_without_panicking() {
+        // The chain step (verify_pair) must length-check before verify_with
+        // slices fixed-size keys/signatures.
+        let chain = honest_chain();
+        let genesis = gate(chain[0].clone()).expect("genesis");
+        let cases: [fn(&mut ChrononRecord); 3] = [
+            |r| r.public_key = vec![1u8; 31].into(),
+            |r| r.forward_foretis = vec![1u8; 10].into(),
+            |r| r.backward_foretis = Vec::new().into(),
+        ];
+        for (i, mutate) in cases.iter().enumerate() {
+            let mut record = chain[1].clone();
+            mutate(&mut record);
+            let result = std::panic::catch_unwind(|| {
+                UnverifiedSignatureEnvelope::from_parsed(record)
+                    .into_clean_authenticated(crypto().as_ref(), &genesis)
+            });
+            let Ok(result) = result else {
+                panic!("hostile case {i} panicked the chain gate");
+            };
+            assert!(result.is_err(), "hostile case {i} must be rejected");
+        }
+    }
+
+    #[test]
+    fn replayed_genesis_as_second_record_is_rejected() {
+        let chain = honest_chain();
+        let genesis = gate(chain[0].clone()).expect("genesis");
+        let replay = UnverifiedSignatureEnvelope::from_parsed(chain[0].clone())
+            .into_clean_authenticated(crypto().as_ref(), &genesis);
+        assert!(replay.is_err(), "[genesis, genesis] must not chain");
     }
 
     /// Verify `[genesis, 2, .., N]` the way Communerdette's Take 3 gate does

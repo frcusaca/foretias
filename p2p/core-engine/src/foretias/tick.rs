@@ -587,6 +587,18 @@ pub fn verify_pair(
             )
         };
 
+    // Records reach here from the wire: check fixed Ed25519 sizes before
+    // `verify_with`, which slices them as fixed-size arrays.
+    if curr.signature_algorithm == "Ed25519" {
+        let key_ok = prev.public_key.len() == 32 && curr.public_key.len() == 32;
+        let sig_ok = forward_sig.len() == ED25519_SIG_LEN && backward_sig.len() == ED25519_SIG_LEN;
+        if !key_ok || !sig_ok {
+            return Err(NodeError::InvalidInput(
+                "chronon pair has a wrong-length Ed25519 key or signature".into(),
+            ));
+        }
+    }
+
     let forward_valid = crypto.verify_with(
         &prev.public_key,
         &curr.signature_algorithm,
