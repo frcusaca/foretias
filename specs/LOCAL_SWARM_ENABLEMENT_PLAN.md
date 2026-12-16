@@ -38,12 +38,21 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
 - [ ] Verify work committed to `swarm-b-verify`; merge into `swarm-enablement`
 
 ## Stream C — Attestation wiring (owner files: `calendar/task_queue.rs`, `calendar/mod.rs`, `server/mod.rs`)
-- [ ] Create worktree `git worktree add -b swarm-c-attest /yolo/foretias/.claude/worktrees/swarm-c-attest_7316 swarm-enablement`
-- [ ] R4: production pool constructed with Communerd + Chronomatter (tests first)
-- [ ] R4: Calendar schedules `DoChrononAttestation` every `every_n_chronons` via `CommunerdetteLine`; evidence recorded as `CleanAuthenticated<R>`
-- [ ] R4: Toppoli test: N peers, attestations recorded > 0, tick recording unaffected (priority invariant)
-- [ ] R6: per-peer MirrorStore path; disconnect logs below ERROR; heartbeat NoPeers rate-limited
-- [ ] Verify work committed to `swarm-c-attest`; merge into `swarm-enablement`
+- [x] Create worktree `git worktree add -b swarm-c-attest /yolo/foretias/.claude/worktrees/swarm-c-attest_7316 swarm-enablement`
+      (2026-12-15 16:03)
+- [x] R4: production pool constructed with Communerd + Chronomatter (tests first)
+      (2026-12-15 16:03)
+- [x] R4: Calendar schedules `DoChrononAttestation` every `every_n_chronons` via `CommunerdetteLine`; evidence recorded as `CleanAuthenticated<R>`
+      (2026-12-15 16:03)
+- [x] R4: Toppoli test: N peers, attestations recorded > 0, tick recording unaffected (priority invariant)
+      (2026-12-15 16:03)
+  - [x] Detected: recording blocked by 5 causes (DHT TBID index empty [A]; latest-tick slice semantics [B]; genesis verify NotYetImplemented [R8]; stamp↔tick gap [R9]; inspect-attestations verifies wrong content [A]). Priority-invariant Toppoli passes; `scheduled_attestation_records_external_attestation` ignored as blocked.
+      (2026-12-15 16:03)
+  - [ ] Un-ignore `scheduled_attestation_records_external_attestation` once A, B, E land
+- [x] R6: per-peer MirrorStore path; disconnect logs below ERROR; heartbeat NoPeers rate-limited
+      (2026-12-15 16:03)
+- [x] Verify work committed to `swarm-c-attest`; merge into `swarm-enablement`
+      (2026-12-15 16:03)
 
 ## Stream D — Tooling + docs (owner files: `integration-tests/start_local_peers.py`, `HOWTO.md`, AGENTS.md CLI section, `specs/FORETIAS_HOWTO_SPEC.md`)
 - [x] Create worktree `git worktree add -b swarm-d-tooling /yolo/foretias/.claude/worktrees/swarm-d-tooling_7316 swarm-enablement`
@@ -56,6 +65,12 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
       (2026-12-15 15:55)
 - [x] Verify work committed to `swarm-d-tooling`; merge into `swarm-enablement`
       (2026-12-15 15:55)
+
+## Stream E — Genesis verification + stamp/tick correspondence (owner files: core-engine `foretias/clean_auth.rs` genesis path, `foretias/tick.rs` genesis blob helpers, `chronomatter/mod.rs` read-only unless R9 requires)
+- [ ] Create worktree `git worktree add -b swarm-e-genesis /yolo/foretias/.claude/worktrees/swarm-e-genesis_7316 swarm-enablement`
+- [ ] R8: KAT-style failing tests first; restore genesis verification for `tb_version >= 1`; report/fix `tb_version == 0` binding
+- [ ] R9: determine stamp/tick semantics; fix attestation fetch to use the producing record
+- [ ] Verify work committed to `swarm-e-genesis`; merge into `swarm-enablement`
 
 ## Finalize
 - [ ] On `swarm-enablement`: `cargo fmt --check`, `cargo clippy --workspace --all-targets` (0 warnings),

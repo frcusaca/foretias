@@ -2,7 +2,7 @@
 
 **Scope:** Major — make a multi-process local P2P swarm of `foretias serve` processes actually
 discover each other, mutually attest, and cross-verify, as promised by `HOWTO.md` §2–§4.
-**Status:** Approved for implementation (2026-12-15). Paired plan: `LOCAL_SWARM_ENABLEMENT_PLAN.md`.
+**Status:** Approved for implementation (2026-12-15). R8/R9 added 2026-12-15 after Stream C findings. Paired plan: `LOCAL_SWARM_ENABLEMENT_PLAN.md`.
 **Authority:** This spec does not invent protocol. Every behavior below is already specified in
 `CLI_SPECIFIED.md`, `FORETIAS_CLI_SPEC.md`, `COMBINED_GROUP4_SPEC.md` §5, and
 `COMBINED_GROUP7_COMMUNERDETTE_SPEC.md`; this spec records where the production `serve` path diverges
@@ -94,6 +94,26 @@ always shut down peers on EOF/exception (`finally`/`atexit`); send SIGINT or rel
 stamp filenames; summary counts. Correct `HOWTO.md` and the `AGENTS.md` CLI section (flag spellings,
 `verify-with-proof`, persisted file names, output shapes) to match the binary.
 
+### R8 — Genesis verification restored (Take 3 gate)
+`UnverifiedSignatureEnvelope<ChrononRecord>::verify(crypto, None)` (core-engine `clean_auth.rs` ~592) returns
+`NotYetImplemented` for every `tb_version >= 1` genesis, which is what production Chronomatter creates — so no remote
+chronon chain (and no attestation evidence anchored on it) can become `CleanAuthenticated` in production. This is a
+**regression**, not new protocol: `TBID_SPHINCS_KEY_PLAN.md` Tasks 2.3–2.4 specified and (2026-05-10) implemented
+`verify_genesis_signature` over `tbid.raw_bytes() || tick_be || per_tick_public_key` with the TBID dual-key; when
+`CHRONON_RECORD_CLEANUP_SPEC.md` Fix 3 moved the genesis signature into `forward_foretis`/`backward_foretis`
+(signing side: `chronomatter/mod.rs` `build_genesis_with_pqc`), the verifier was not carried over.
+Required: verify the embedded genesis signature against the record's TBID (both halves of the dual key) and the
+Ed25519 auto-attestation signature, reject on any mismatch, with KAT-style tests (valid genesis, tampered pubkey,
+tampered TBID, truncated/over-long signature, wrong tb_version). Also report what binds a `tb_version == 0` genesis to
+its TBID (today: only "public_key non-empty") and fix or flag.
+
+### R9 — Stamp ↔ tick correspondence for attestation fetches
+Stream C observed that each stamp consumes a chronon number that never gets a tick record, so fetching "the tick that
+produced a stamp" returns the next tick. Determine the intended Chronomatter semantics (stamps vs ticks vs
+`chronon_stamp_count`; AGENTS.md MISC: an expiring chronon is cryptographically disabled from making additional
+stamps after producing its forward_foretis) and make the attestation fetch path use the correct record, without
+changing signing semantics unless the spec requires it.
+
 ## 3. Acceptance (the definition of done)
 A multi-process integration test (`foretias-server/tests/swarm_cli.rs`, using
 `env!("CARGO_BIN_EXE_foretias")`, `#[ignore = "swarm: multi-process, ~60s"]` like Toppoli) that:
@@ -107,5 +127,5 @@ Plus: `start_local_peers.py --peers 10` scripted run shows non-zero peer counts 
 
 ## 4. Out of scope
 StartStream / MirrorDispatcher extensions (Group 4 deferred; gated by AGENTS.md on a Group 4 spec
-revision), PQC genesis verification (`tb_version >= 1` NotYetImplemented), DHT shared-key
+revision), DHT shared-key
 last-writer-wins redesign (record as a finding if observed), bindings.
