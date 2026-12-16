@@ -1018,7 +1018,7 @@ impl Communerd {
             match communerd.admit_discovered(peer_pool, &peer_addr).await {
                 Admission::New => {
                     peer_pool.add_peer(peer_addr).await;
-                    tracing::info!(component = "communerd", peer = %peer_record.peer_id, rpc = %peer_record.json_rpc, "communerd: DHT-discovered peer added to pool");
+                    tracing::info!(component = "communerd", peer = %peer_record.peer_id, rpc = %peer_record.json_rpc, tbid = %peer_record.tbid, "communerd: DHT-discovered peer added to pool");
                 }
                 Admission::Known | Admission::AtCapacity => {}
             }

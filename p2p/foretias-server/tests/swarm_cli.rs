@@ -96,6 +96,19 @@ impl Peer {
             .collect()
     }
 
+    /// TBIDs of peers learned from signed DHT registration records.
+    ///
+    /// TODO(stream B/C): switch to `foretias status` once it exposes the
+    /// discovered TBID set (`peer_count` alone also counts `--peer` seeds and
+    /// so cannot prove discovery).
+    fn discovered_tbids(&self) -> BTreeSet<String> {
+        self.log()
+            .lines()
+            .filter(|l| l.contains("communerd: DHT-discovered peer added to pool"))
+            .filter_map(|l| field_value(l, "tbid"))
+            .collect()
+    }
+
     fn is_running(&mut self) -> bool {
         match self.child.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
@@ -396,14 +409,40 @@ fn tail(s: &str, n: usize) -> String {
 #[test]
 #[ignore = "swarm: multi-process ~60s"]
 fn swarm_peers_discover_each_other() {
-    let mut swarm = Swarm::start("discovery", 0, PEERS);
-    let found = swarm.wait_discovery(DISCOVERY_TIMEOUT);
+    // Real discovery: every peer is told only about peer 0 (no `--peer`), so
+    // every TBID a peer learns comes from a signed DHT registration record.
+    // Required: (1) every peer learns ≥1 other TBID; (2) peers 1 and 2, never
+    // told about each other, learn each other's TBIDs.
+    //
+    // Full mesh is NOT asserted: the shared `/peers/v1` key is last-writer-wins
+    // per storing node, so e.g. peer 0 may only see peer 1 after a 60 s refresh
+    // (spec §4 finding; redesign out of scope).
+    let swarm = Swarm::start("discovery", 0, PEERS);
+    let tbids: Vec<String> = swarm
+        .peers
+        .iter()
+        .map(|p| p.tbid_hex().expect("banner prints TBID"))
+        .collect();
+    let deadline = Instant::now() + DISCOVERY_TIMEOUT;
+    let (found, ok) = loop {
+        let found: Vec<BTreeSet<String>> = swarm.peers.iter().map(Peer::discovered_tbids).collect();
+        let ok = found
+            .iter()
+            .enumerate()
+            .all(|(i, f)| f.iter().any(|t| *t != tbids[i]))
+            && found[1].contains(&tbids[2])
+            && found[2].contains(&tbids[1]);
+        if ok || Instant::now() > deadline {
+            break (found, ok);
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    };
     for (p, f) in swarm.peers.iter().zip(&found) {
-        eprintln!("peer {} discovered {:?}", p.idx, f);
+        eprintln!("peer {} discovered {} TBIDs", p.idx, f.len());
     }
     assert!(
-        found.iter().all(|f| !f.is_empty()),
-        "every peer must discover ≥1 other peer within {DISCOVERY_TIMEOUT:?}; \
+        ok,
+        "discovery failed within {DISCOVERY_TIMEOUT:?}: tbids = {tbids:?}, \
          discovered = {found:?}\n{}",
         swarm.describe()
     );
