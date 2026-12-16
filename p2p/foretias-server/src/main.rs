@@ -139,9 +139,11 @@ enum Commands {
     /// Query a running server's status over the Noise transport and print it as JSON.
     ///
     /// Output (stdout, one JSON object): {"tbid": hex, "tbn": str, "tick_count": u64,
-    /// "peer_count": usize, "p2p_enabled": bool, "dormant": bool}. `peer_count` is
-    /// the size of the server's Communerd peer pool: configured --peer entries plus
-    /// DHT-discovered peers, not live connections (0 when P2P is not enabled).
+    /// "peer_count": usize, "discovered_tbids": [hex], "p2p_enabled": bool,
+    /// "dormant": bool}. `peer_count` is the size of the server's Communerd peer pool:
+    /// configured --peer entries plus DHT-discovered peers, not live connections (0
+    /// when P2P is not enabled). `discovered_tbids` is the sorted list of other TBIDs
+    /// whose DHT registration record passed validation (empty without P2P).
     /// Exits non-zero when the server cannot be reached.
     Status {
         /// Server address (the Noise JSON-RPC --addr of `serve`, not the libp2p port)

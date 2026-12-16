@@ -763,15 +763,22 @@ pub fn handle_authenticated_ping(server: &TimeFamilyServer, params: Value) -> Js
 /// Handle `status`.
 ///
 /// Result: `{ "tbid": hex, "tbn": str, "tick_count": u64, "peer_count": usize,
-/// "p2p_enabled": bool, "dormant": bool }`. `peer_count` is the size of Communerd's
-/// peer pool: configured `--peer` entries plus DHT-discovered peers (0 when P2P is
-/// not enabled). It is not a count of live connections.
+/// "discovered_tbids": [hex], "p2p_enabled": bool, "dormant": bool }`. `peer_count`
+/// is the size of Communerd's peer pool: configured `--peer` entries plus
+/// DHT-discovered peers (0 when P2P is not enabled). It is not a count of live
+/// connections. `discovered_tbids` lists, sorted, the other TBIDs whose DHT
+/// registration passed `validate_peer_registration` (read-only; empty when P2P
+/// is not enabled).
 pub async fn handle_status(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse {
     let id = params.get("id").cloned();
     let peer_count = match server.communerd() {
         Some(com) => com.known_peers().await.len(),
         None => 0,
     };
+    let discovered_tbids = server
+        .communerd()
+        .map(|com| status_discovered_tbids(com.discovered_tbids(), &server.tbid()))
+        .unwrap_or_default();
     resp_success(
         server,
         id,
@@ -780,10 +787,23 @@ pub async fn handle_status(server: &TimeFamilyServer, params: Value) -> JsonRpcR
             "tbn": server.tbn(),
             "tick_count": server.current_tick(),
             "peer_count": peer_count,
+            "discovered_tbids": discovered_tbids,
             "p2p_enabled": server.communerd().is_some(),
             "dormant": server.is_dormant(),
         }),
     )
+}
+
+/// Sorted hex TBIDs from Communerd's discovery index, excluding `own`.
+fn status_discovered_tbids(discovered: Vec<Tbid>, own: &Tbid) -> Vec<String> {
+    let mut hexes: Vec<String> = discovered
+        .into_iter()
+        .filter(|t| t != own)
+        .map(|t| t.to_hex())
+        .collect();
+    hexes.sort_unstable();
+    hexes.dedup();
+    hexes
 }
 
 pub fn handle_collision_status(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse {
@@ -3099,7 +3119,28 @@ mod tests {
         assert_eq!(result["tbid"], Value::from(server.tbid().to_hex()));
         assert_eq!(result["peer_count"], Value::from(0));
         assert_eq!(result["p2p_enabled"], Value::Bool(false));
+        assert_eq!(result["discovered_tbids"], serde_json::json!([]));
         assert!(result["tick_count"].is_u64());
+    }
+
+    #[tokio::test]
+    async fn handle_status_with_communerd_reports_empty_discovery() {
+        let server = make_server().with_communerd(Default::default());
+        let result = handle_status(&server, serde_json::json!({}))
+            .await
+            .result
+            .expect("status must succeed");
+        assert_eq!(result["p2p_enabled"], Value::Bool(true));
+        assert_eq!(result["discovered_tbids"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn status_discovered_tbids_sorted_deduped_without_own() {
+        let own = Tbid::from_raw([0x11; 96]);
+        let a = Tbid::from_raw([0x22; 96]);
+        let b = Tbid::from_raw([0x33; 96]);
+        let listed = status_discovered_tbids(vec![b, own, a, b], &own);
+        assert_eq!(listed, vec![a.to_hex(), b.to_hex()]);
     }
 
     #[test]

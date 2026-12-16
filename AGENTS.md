@@ -519,7 +519,13 @@ target/release/foretias verify --message "hello world" --foretis-file stamp.json
 # Verify with proof (fetch calendar slice, verify locally; prints {"verified": ..., "calendar_records": [...], ...}):
 target/release/foretias verify-with-proof --message "hello world" --foretis-file stamp.json --server 127.0.0.1:4001
 
-# Inspect external attestations in a persisted calendar file:
+# Query a running server's status (Noise JSON-RPC --addr, not the libp2p port); prints
+# {"tbid", "tbn", "tick_count", "peer_count", "discovered_tbids": [hex, ...], "p2p_enabled", "dormant"}.
+# discovered_tbids = other TBIDs learned from validated DHT registration records (read-only):
+target/release/foretias status --server 127.0.0.1:4001
+
+# Inspect external attestations in a persisted calendar file (each line ends with
+# content=not-re-checkable-offline; the signature is checked against the stored attester tick key):
 target/release/foretias inspect-attestations --calendar /tmp/cal/<TBID_HEX>.json
 ```
 
