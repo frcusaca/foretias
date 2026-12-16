@@ -4,6 +4,14 @@
 #include <string.h>
 
 #ifdef OQS_ENABLE_SIG_sphincs_sha2_256f_simple
+
+_Static_assert(FORETIAS_TBID_V1_SLH_DSA_SK_BYTES == OQS_SIG_sphincs_sha2_256f_simple_length_secret_key,
+               "TBID V1 SLH-DSA secret size must match liboqs");
+_Static_assert(FORETIAS_TBID_V1_SLH_DSA_SIG_BYTES == OQS_SIG_sphincs_sha2_256f_simple_length_signature,
+               "TBID V1 SLH-DSA signature size must match liboqs");
+_Static_assert(FORETIAS_TBID_V1_SIG_BYTES ==
+               FORETIAS_TBID_V1_ED25519_SIG_BYTES + FORETIAS_TBID_V1_SLH_DSA_SIG_BYTES,
+               "TBID V1 signature layout");
 ForetiasResult foretias_tbid_v1_keypair(
     ForetiasTbidV1SecretKey* secret_out,
     ForetiasTbidV1PubKey*    public_out)
@@ -63,7 +71,11 @@ ForetiasResult foretias_tbid_v1_sign(
     if (secret == NULL || msg == NULL || sig_out == NULL) {
         return FORETIAS_ERR_BAD_INPUT;
     }
-    if (sig_out->len < FORETIAS_TBID_V1_SIG_BYTES) {
+    if (sig_out->len != FORETIAS_TBID_V1_SIG_BYTES) {
+        return FORETIAS_ERR_BAD_INPUT;
+    }
+    /* Sizes the SLH-DSA decrypt into a fixed stack buffer. */
+    if (secret->slh_dsa_plaintext_len != FORETIAS_TBID_V1_SLH_DSA_SK_BYTES) {
         return FORETIAS_ERR_BAD_INPUT;
     }
 
@@ -113,7 +125,9 @@ ForetiasResult foretias_tbid_v1_verify(
     if (public_key == NULL || msg == NULL || sig == NULL) {
         return FORETIAS_ERR_BAD_INPUT;
     }
-    if (sig->len < FORETIAS_TBID_V1_SIG_BYTES) {
+    /* sig->len is caller-controlled (wire-derived). The buffer holds exactly
+     * FORETIAS_TBID_V1_SIG_BYTES, so anything larger would over-read it below. */
+    if (sig->len != FORETIAS_TBID_V1_SIG_BYTES) {
         return FORETIAS_ERR_BAD_INPUT;
     }
 

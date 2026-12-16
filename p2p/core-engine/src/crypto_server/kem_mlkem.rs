@@ -27,8 +27,14 @@ pub fn mlkem_768_keypair() -> Result<(SignatureBytes, SignatureBytes), CryptoErr
 pub fn mlkem_768_encapsulate(
     public_key: &SignatureBytes,
 ) -> Result<(SignatureBytes, SignatureBytes), CryptoError> {
+    // Exact-size check before the copy: the peer's public key is untrusted input.
+    if public_key.len() != FORETIAS_KEM_MAX_PUBKEY_BYTES as usize {
+        return Err(CryptoError::BadInput(
+            "ML-KEM-768 public key length mismatch",
+        ));
+    }
     let mut pk: ForetiasKemPubKey = unsafe { std::mem::zeroed() };
-    pk.bytes[..public_key.len()].copy_from_slice(public_key);
+    pk.bytes.copy_from_slice(&public_key[..]);
     pk.len = public_key.len();
     let mut ct: ForetiasKemCiphertext = unsafe { std::mem::zeroed() };
     let mut ss: [u8; 32] = [0u8; 32];
@@ -46,11 +52,22 @@ pub fn mlkem_768_decapsulate(
     secret_key: &SignatureBytes,
     ciphertext: &SignatureBytes,
 ) -> Result<SignatureBytes, CryptoError> {
+    // Exact-size checks before the copies: the ciphertext is untrusted input.
+    if secret_key.len() != FORETIAS_KEM_MAX_SECRET_BYTES as usize {
+        return Err(CryptoError::BadInput(
+            "ML-KEM-768 secret key length mismatch",
+        ));
+    }
+    if ciphertext.len() != FORETIAS_KEM_MAX_CIPHERTEXT as usize {
+        return Err(CryptoError::BadInput(
+            "ML-KEM-768 ciphertext length mismatch",
+        ));
+    }
     let mut sk: ForetiasKemSecretKey = unsafe { std::mem::zeroed() };
-    sk.bytes[..secret_key.len()].copy_from_slice(secret_key);
+    sk.bytes.copy_from_slice(&secret_key[..]);
     sk.len = secret_key.len();
     let mut ct: ForetiasKemCiphertext = unsafe { std::mem::zeroed() };
-    ct.bytes[..ciphertext.len()].copy_from_slice(ciphertext);
+    ct.bytes.copy_from_slice(&ciphertext[..]);
     ct.len = ciphertext.len();
     let mut ss: [u8; 32] = [0u8; 32];
     let rc = unsafe { foretias_mlkem_768_decapsulate(&sk, &ct, ss.as_mut_ptr()) };

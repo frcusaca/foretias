@@ -24,6 +24,8 @@ set(TEST_SOURCES
 add_executable(test_all ${TEST_SOURCES})
 target_link_libraries(test_all PRIVATE foretias_core)
 target_include_directories(test_all PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+# liboqs headers: test_pqc_bounds.c needs the OQS_ENABLE_* guards and libsodium.
+target_include_directories(test_all SYSTEM PRIVATE ${OQS_INCLUDE_DIR} ${SODIUM_INCLUDE_DIR})
 
 # Register with CTest
 add_test(NAME foretias_core_tests COMMAND test_all)
