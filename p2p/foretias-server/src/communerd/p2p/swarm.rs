@@ -173,6 +173,13 @@ pub async fn build_and_spawn_swarm(
         })
         .build();
 
+    // Kademlia defaults to auto mode, which stays in client mode until an
+    // external address is confirmed (needs AutoNAT, absent here). A client-mode
+    // node neither serves records nor is added to peers' routing tables, so
+    // DHT registration/discovery can never work on a local or LAN swarm.
+    // Every foretias node is a full DHT participant: force server mode.
+    swarm.behaviour_mut().kad.set_mode(Some(kad::Mode::Server));
+
     if let Some(listen_addr) = listen {
         swarm
             .listen_on(listen_addr)
@@ -404,6 +411,12 @@ async fn swarm_loop(
                                 tracing::debug!(peer = %peer_id, "libp2p identify sent");
                             }
                             identify::Event::Received { peer_id, info, .. } => {
+                                // Inbound connections carry no dialable address for
+                                // the remote; its identify listen addrs make it
+                                // reachable through the DHT routing table.
+                                for addr in &info.listen_addrs {
+                                    swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+                                }
                                 let _ = tx.send(NetworkEvent::Identified {
                                     peer_id,
                                     info: Box::new(info.clone()),
@@ -464,7 +477,8 @@ async fn swarm_loop(
                                            key: k,
                                            error: e.to_string(),
                                        });
-                                       tracing::warn!(?e, "DHT: PutRecord failed");
+                                       // Communerd logs the failure at WARN with its key.
+                                       tracing::debug!(?e, "DHT: PutRecord failed");
                                    }
                                }
                                kad::QueryResult::GetRecord(Err(e)) => {
