@@ -1741,6 +1741,29 @@ impl communerdette::CommunerdetteHost for Communerd {
         }
     }
 
+    async fn host_execute_latest_calendar_slice(
+        &self,
+        peer: &PeerAddr,
+        target_tbid: &str,
+        count: u64,
+    ) -> Result<Vec<ChrononRecord>, TransportError> {
+        if peer.peer_id.is_some() && self.p2p_cmd_tx().is_some() {
+            match self
+                .libp2p_transport
+                .get_latest_calendar_slice(peer, target_tbid, count)
+                .await
+            {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    tracing::debug!(%peer, ?e, "communerdette: libp2p latest slice failed, falling back");
+                }
+            }
+        }
+        self.transport
+            .get_latest_calendar_slice(peer, target_tbid, count)
+            .await
+    }
+
     async fn host_execute_channel_bind_challenge(
         &self,
         peer: &PeerAddr,

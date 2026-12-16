@@ -77,6 +77,13 @@ pub(crate) trait CommunerdetteHost: Send + Sync {
         tick_start: u64,
         count: u64,
     ) -> Result<Vec<ChrononRecord>, TransportError>;
+    /// Ask `peer` for the newest `count` records of `target_tbid`'s own calendar.
+    async fn host_execute_latest_calendar_slice(
+        &self,
+        peer: &PeerAddr,
+        target_tbid: &str,
+        count: u64,
+    ) -> Result<Vec<ChrononRecord>, TransportError>;
     /// Execute a channel_bind_challenge RPC (Phase 12.0).
     async fn host_execute_channel_bind_challenge(
         &self,
@@ -1112,6 +1119,17 @@ impl CommunerdetteExecutor {
             .await
     }
 
+    /// Ask the target TBID's owner for its newest record (`latest: true`).
+    async fn do_latest_calendar_slice(
+        &self,
+        peer: &PeerAddr,
+    ) -> Result<Vec<ChrononRecord>, TransportError> {
+        let tbid_hex = self.target_tbid.to_hex();
+        self.host
+            .host_execute_latest_calendar_slice(peer, &tbid_hex, 1)
+            .await
+    }
+
     /// Phase 12.0: Channel-bind challenge, awaiting channel-bind integration.
     #[allow(dead_code)]
     async fn do_channel_bind_challenge(
@@ -1299,6 +1317,30 @@ impl Communerdette {
                 "empty calendar slice for single tick request".into(),
             )),
         }
+    }
+
+    /// Fetch the target TBID's newest chronon through the Take 3 inbound gate.
+    ///
+    /// The reply must hold exactly one record; it is gated like any slice, so
+    /// a mid-chain record is subject to the same first-record rule (D1).
+    async fn execute_latest_chronon(
+        executor: &CommunerdetteExecutor,
+        timeout: TokioDuration,
+    ) -> Result<CleanAuthenticated<ChrononRecord>, CommunerdetteError> {
+        let peer = executor.resolve_peer().await?;
+        let raw = tokio::time::timeout(timeout, executor.do_latest_calendar_slice(&peer))
+            .await
+            .map_err(|_| CommunerdetteError::Transport(TransportError::Timeout))??;
+        if raw.len() != 1 {
+            return Err(CommunerdetteError::Structural(format!(
+                "latest-chronon reply must hold exactly one record, got {}",
+                raw.len()
+            )));
+        }
+        let mut gated = executor.gate_chronon_records(raw)?;
+        gated.pop().ok_or_else(|| {
+            CommunerdetteError::Structural("latest-chronon gate returned no record".into())
+        })
     }
 
     /// Execute stamp with full Take 3 inbound gate (Phase 11.1 — spec §11.5).
@@ -1942,6 +1984,31 @@ impl CommunerdetteLine {
         result
     }
 
+    /// Fetch the remote TBID's newest chronon record.
+    ///
+    /// Asks the line's target TBID owner for its own latest record (`latest:
+    /// true`, `tbid` = this line's TBID) and returns it as
+    /// `CleanAuthenticated<ChrononRecord>` after the Take 3 inbound gate.
+    pub async fn get_latest_chronon(
+        &self,
+    ) -> Result<CleanAuthenticated<ChrononRecord>, CommunerdetteError> {
+        let timeout = TokioDuration::from_secs(15);
+        let executor = CommunerdetteExecutor::new(
+            Arc::clone(&self.host),
+            self.target_tbid,
+            Arc::clone(&self.crypto),
+            Arc::clone(&self.clock),
+            None,
+        );
+        let result = Communerdette::execute_latest_chronon(&executor, timeout).await;
+        if result.is_ok() {
+            let now_ns = self.clock.now_ns().unwrap_or(0);
+            let flags = self.inner.liveness_flags();
+            flags.set_last_application_rpc_ns(now_ns);
+        }
+        result
+    }
+
     /// Stamp content on the remote TBID.
     ///
     /// Returns a clean-authenticated ForetisRecord after running the Take 3 inbound gate.
@@ -2310,6 +2377,15 @@ mod tests {
             &self,
             _peer: &PeerAddr,
             _tick_start: u64,
+            _count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            Err(TransportError::Unsupported("mock".into()))
+        }
+
+        async fn host_execute_latest_calendar_slice(
+            &self,
+            _peer: &PeerAddr,
+            _target_tbid: &str,
             _count: u64,
         ) -> Result<Vec<ChrononRecord>, TransportError> {
             Err(TransportError::Unsupported("mock".into()))
@@ -3564,6 +3640,8 @@ mod tests {
         dht_record: Option<PeerRegistrationRecord>,
         calendar_response: Mutex<Option<Vec<ChrononRecord>>>,
         stamp_response: Mutex<Option<serde_json::Value>>,
+        /// `(target_tbid, count)` of each latest-slice request.
+        latest_requests: Mutex<Vec<(String, u64)>>,
     }
 
     impl ConfigurableMockHost {
@@ -3572,6 +3650,7 @@ mod tests {
                 dht_record,
                 calendar_response: Mutex::new(None),
                 stamp_response: Mutex::new(None),
+                latest_requests: Mutex::new(Vec::new()),
             }
         }
 
@@ -3631,6 +3710,21 @@ mod tests {
                 .ok_or_else(|| TransportError::Unsupported("no calendar response set".into()))
         }
 
+        async fn host_execute_latest_calendar_slice(
+            &self,
+            _peer: &PeerAddr,
+            target_tbid: &str,
+            count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            self.latest_requests
+                .lock()
+                .push((target_tbid.to_string(), count));
+            self.calendar_response
+                .lock()
+                .clone()
+                .ok_or_else(|| TransportError::Unsupported("no calendar response set".into()))
+        }
+
         async fn host_execute_channel_bind_challenge(
             &self,
             _peer: &PeerAddr,
@@ -3684,6 +3778,73 @@ mod tests {
             matches!(result, Err(CommunerdetteError::Structural(_))),
             "error must be Structural, got: {:?}",
             result
+        );
+    }
+
+    fn latest_fixture(
+        records: Vec<ChrononRecord>,
+    ) -> (Arc<ConfigurableMockHost>, CommunerdetteExecutor, Tbid) {
+        let tbid = Tbid::from_raw([0u8; 96]);
+        let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
+            foretias_core::crypto_server::new_software(
+                foretias_core::crypto_server::ForetiasCurve::Ed25519,
+            )
+            .expect("libsodium"),
+        );
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let host = Arc::new(ConfigurableMockHost::new(Some(make_record(
+            "peer-1",
+            "127.0.0.1:4002",
+        ))));
+        host.set_calendar_response(records);
+        let executor = CommunerdetteExecutor::new(host.clone(), tbid, crypto, clock, None);
+        (host, executor, tbid)
+    }
+
+    #[tokio::test]
+    async fn execute_latest_chronon_asks_target_tbid_and_gates_reply() {
+        let tbid = Tbid::from_raw([0u8; 96]);
+        let (host, executor, _) = latest_fixture(vec![make_test_chronon_record(&tbid, 1)]);
+        let record = Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5))
+            .await
+            .expect("gated genesis record");
+        assert_eq!(*record.chronon_number(), 1);
+        assert_eq!(
+            *host.latest_requests.lock(),
+            vec![(tbid.to_hex(), 1)],
+            "the request must name the line's own target TBID and ask for one record"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_latest_chronon_rejects_empty_and_multi_record_replies() {
+        let tbid = Tbid::from_raw([0u8; 96]);
+        for records in [
+            vec![],
+            vec![
+                make_test_chronon_record(&tbid, 1),
+                make_test_chronon_record(&tbid, 2),
+            ],
+        ] {
+            let (_, executor, _) = latest_fixture(records);
+            let result =
+                Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5)).await;
+            assert!(
+                matches!(result, Err(CommunerdetteError::Structural(_))),
+                "got {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_latest_chronon_rejects_foreign_tbid_record() {
+        let other = Tbid::from_raw([7u8; 96]);
+        let (_, executor, _) = latest_fixture(vec![make_test_chronon_record(&other, 1)]);
+        let result =
+            Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5)).await;
+        assert!(
+            matches!(result, Err(CommunerdetteError::TbidMismatch { .. })),
+            "got {result:?}"
         );
     }
 
@@ -3844,6 +4005,15 @@ mod tests {
         ) -> Result<Vec<ChrononRecord>, TransportError> {
             Err(TransportError::Unsupported("mock".into()))
         }
+        async fn host_execute_latest_calendar_slice(
+            &self,
+            _peer: &PeerAddr,
+            _target_tbid: &str,
+            _count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            Err(TransportError::Unsupported("mock".into()))
+        }
+
         async fn host_execute_channel_bind_challenge(
             &self,
             _: &PeerAddr,
@@ -4148,6 +4318,18 @@ mod tests {
             &self,
             _peer: &PeerAddr,
             _tick_start: u64,
+            _count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            self.calendar_response
+                .lock()
+                .clone()
+                .ok_or_else(|| TransportError::Unsupported("no calendar response set".into()))
+        }
+
+        async fn host_execute_latest_calendar_slice(
+            &self,
+            _peer: &PeerAddr,
+            _target_tbid: &str,
             _count: u64,
         ) -> Result<Vec<ChrononRecord>, TransportError> {
             self.calendar_response

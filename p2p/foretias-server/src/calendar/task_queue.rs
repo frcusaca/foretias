@@ -375,7 +375,7 @@ async fn handle_task(worker_id: usize, task: CalendarTask, ctx: &WorkerContext) 
 ///
 /// Full flow:
 /// 1. Obtain a `CommunerdetteLine` for `target_tbid` via Communerd
-/// 2. Fetch the target's latest chronon via `line.get_chronon(u64::MAX)`
+/// 2. Fetch the target's latest chronon via `line.get_latest_chronon()`
 /// 3. Internally stamp via Chronomatter (stamp-free, within trust boundary)
 /// 4. Sign the ForetisRecord with Calendar's key
 /// 5. Transmit the stamped content to the target via `line.stamp()`
@@ -424,7 +424,7 @@ async fn run_chronon_attestation(
 
     // ── Step 2: Request target's latest chronon ──────────────────────────
     let line = communerd.line_for_tbid(tbid);
-    let target_record = match line.get_chronon(u64::MAX).await {
+    let target_record = match line.get_latest_chronon().await {
         Ok(record) => record,
         Err(e) => {
             warn!(
@@ -618,7 +618,7 @@ async fn record_chronon_attestation(
 ///
 /// Full flow:
 /// 1. Obtain a `CommunerdetteLine` for `target_tbid` via Communerd
-/// 2. Fetch the target's latest epoch via `line.get_calendar_slice(u64::MAX, 1)`
+/// 2. Fetch the target's latest epoch via `line.get_latest_chronon()`
 /// 3. Internally stamp via Chronomatter (stamp-free, within trust boundary)
 /// 4. Sign the ForetisRecord with Calendar's key
 /// 5. Transmit the stamped content to the target via `line.stamp()`
@@ -676,13 +676,16 @@ async fn get_target_latest_epoch(
     target_tbid: &str,
     line: &crate::communerd::CommunerdetteLine,
 ) -> Option<u64> {
-    let slice = line.get_calendar_slice(u64::MAX, 1).await.ok()?;
-    let target_record = slice.into_iter().next().inspect(|_| {
-        warn!(
-            worker_id,
-            target_tbid, "do_epoch_attestation: target returned empty calendar slice"
-        );
-    })?;
+    let target_record = line
+        .get_latest_chronon()
+        .await
+        .inspect_err(|e| {
+            warn!(
+                worker_id,
+                target_tbid, error = %e, "do_epoch_attestation: latest chronon fetch failed"
+            );
+        })
+        .ok()?;
 
     let target_chronon = *target_record.inner().chronon_number();
     info!(
@@ -996,7 +999,7 @@ async fn get_verify_latest_chronon(
     target_tbid: &str,
     line: &crate::communerd::CommunerdetteLine,
 ) -> Option<u64> {
-    let record = line.get_chronon(u64::MAX).await.ok()?;
+    let record = line.get_latest_chronon().await.ok()?;
     let latest_chronon = *record.inner().chronon_number();
     if latest_chronon == 0 {
         info!(

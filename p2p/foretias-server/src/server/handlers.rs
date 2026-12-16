@@ -539,7 +539,9 @@ pub async fn handle_get_calendar_slice(
     };
     if let Some(tbid) = requested_tbid.filter(|t| *t != server.tbid()) {
         if latest {
-            // CommunerdetteLine has no "latest" request yet; refuse rather than guess.
+            // `latest` is answered only by the TBID's owner (the requester's
+            // `CommunerdetteLine::get_latest_chronon` asks the owner directly);
+            // refuse rather than proxy a third TBID's "latest".
             return resp_error(
                 server,
                 id,
@@ -3151,6 +3153,37 @@ mod tests {
         ));
         assert!(CrossNodeVerdict::from_gate(Err(CleanAuthError::ChainBreak)).is_err());
         assert!(CrossNodeVerdict::from_gate(Err(CleanAuthError::NotYetImplemented)).is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_get_calendar_slice_latest_with_own_tbid_is_served_locally() {
+        let server = make_server();
+        for i in 0..3u8 {
+            handle_stamp(&server, serde_json::json!({"content": hex::encode([i])}));
+        }
+        let newest = server.current_tick();
+        let params =
+            serde_json::json!({"latest": true, "count": 1, "tbid": server.tbid().to_hex()});
+        let result = handle_get_calendar_slice(&server, params)
+            .await
+            .result
+            .expect("latest for own TBID must succeed");
+        let records: Vec<ChrononRecord> = serde_json::from_value(result).expect("records");
+        let chronons: Vec<u64> = records.iter().map(|r| *r.chronon_number()).collect();
+        assert_eq!(chronons, vec![newest]);
+        assert_eq!(*records[0].tbid(), server.tbid());
+    }
+
+    #[tokio::test]
+    async fn handle_get_calendar_slice_latest_for_foreign_tbid_is_refused() {
+        let server = make_server();
+        let foreign = Tbid::from_raw([0x5a; 96]).to_hex();
+        let params = serde_json::json!({"latest": true, "count": 1, "tbid": foreign});
+        let err = handle_get_calendar_slice(&server, params)
+            .await
+            .error
+            .expect("latest for a foreign TBID must be refused");
+        assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
 
     #[tokio::test]
