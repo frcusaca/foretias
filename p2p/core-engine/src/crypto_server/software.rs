@@ -238,11 +238,16 @@ impl VerifyOps for SoftwareCryptoServer {
     ) -> Result<bool, CryptoError> {
         match SignatureAlgorithm::from_id_string(alg_id)? {
             SignatureAlgorithm::Ed25519 => {
-                let pk_bytes: [u8; 32] =
-                    pub_key[..32].try_into().map_err(|_| CryptoError::BadKey)?;
-                let sig_bytes: [u8; 64] = sig[..64]
-                    .try_into()
-                    .map_err(|_| CryptoError::BadSignature)?;
+                // `.get` rather than indexing: both are peer-supplied and may be short.
+                // Longer inputs are still truncated to 32 / 64 bytes, as before.
+                let pk_bytes: [u8; 32] = pub_key
+                    .get(..32)
+                    .and_then(|k| k.try_into().ok())
+                    .ok_or(CryptoError::BadKey)?;
+                let sig_bytes: [u8; 64] = sig
+                    .get(..64)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or(CryptoError::BadSignature)?;
                 self.verify_ed25519(
                     &ForetiasPubKey32 { bytes: pk_bytes },
                     msg,

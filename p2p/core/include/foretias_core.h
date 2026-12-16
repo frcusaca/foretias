@@ -79,6 +79,20 @@ typedef enum {
 #define FORETIAS_KEM_MAX_SECRET_BYTES   2400   // ML-KEM-768
 #define FORETIAS_KEM_SHARED_SECRET      32
 
+/* ── Exact per-algorithm sizes (liboqs round-3 parameter sets in use) ──
+ * Wrappers reject any public key / signature / secret whose length differs
+ * from these, in both C and Rust. Each implementing .c file checks these
+ * against the liboqs OQS_SIG_*_length_* macros with _Static_assert. */
+#define FORETIAS_SPHINCS_SHA2_128S_PUB_BYTES     32
+#define FORETIAS_SPHINCS_SHA2_128S_SECRET_BYTES  64
+#define FORETIAS_SPHINCS_SHA2_128S_SIG_BYTES     7856
+#define FORETIAS_SPHINCS_SHA2_256F_PUB_BYTES     64
+#define FORETIAS_SPHINCS_SHA2_256F_SECRET_BYTES  128
+#define FORETIAS_SPHINCS_SHA2_256F_SIG_BYTES     49856
+#define FORETIAS_DILITHIUM3_PUB_BYTES            1952
+#define FORETIAS_DILITHIUM3_SECRET_BYTES         4000
+#define FORETIAS_DILITHIUM3_SIG_BYTES            3293
+
 /* ── TBID V1 size constants (single source of truth, imported by Rust via bindgen) ── */
 #define FORETIAS_TBID_V1_ED25519_PUB_BYTES  32
 #define FORETIAS_TBID_V1_SLH_DSA_PUB_BYTES  64
