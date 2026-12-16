@@ -484,13 +484,10 @@ fn swarm_sigterm_persists_calendar() {
     std::thread::sleep(Duration::from_nanos(CHRONON_NS * 3));
     let victim = &mut swarm.peers[2];
     assert!(victim.tbid_hex().is_some(), "banner must print the TBID");
-    // `<tbid>.json` is written only by `TimeFamilyServer::save` (stamp handlers
-    // or shutdown). Nothing stamped on this peer, so it must be absent now and
-    // present after SIGTERM.
-    assert!(
-        victim.calendar_json().is_none(),
-        "precondition: no calendar JSON before shutdown"
-    );
+    // `<tbid>.json` may already exist (stamp handlers also save), so tie the
+    // evidence to the signal: a clean exit, the SIGTERM shutdown line, and a
+    // calendar file written at or after the moment the signal was sent.
+    let signalled_at = SystemTime::now();
     let status = victim.sigterm_and_wait(Duration::from_secs(20));
     let log = victim.log();
     assert!(
@@ -498,12 +495,24 @@ fn swarm_sigterm_persists_calendar() {
         "SIGTERM'd serve must exit cleanly (got {status:?}); log tail:\n{}",
         tail(&log, 40)
     );
-    let cal = victim.calendar_json();
     assert!(
-        cal.is_some(),
-        "SIGTERM'd peer must persist its calendar to {}; log tail:\n{}",
-        victim.persist_dir().display(),
+        log.contains("Shutting down (SIGTERM)"),
+        "SIGTERM must take the graceful shutdown path; log tail:\n{}",
         tail(&log, 40)
+    );
+    let cal = victim.calendar_json().unwrap_or_else(|| {
+        panic!(
+            "SIGTERM'd peer must persist its calendar to {}; log tail:\n{}",
+            victim.persist_dir().display(),
+            tail(&log, 40)
+        )
+    });
+    let written = std::fs::metadata(&cal)
+        .and_then(|m| m.modified())
+        .expect("calendar mtime");
+    assert!(
+        written >= signalled_at,
+        "calendar must be (re)written by the SIGTERM shutdown, mtime {written:?} < signal {signalled_at:?}"
     );
     // Survivors keep running.
     for p in &mut swarm.peers[..2] {

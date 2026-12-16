@@ -387,6 +387,8 @@ pub struct Communerd {
     registration_state: Arc<RegistrationState>,
     /// R6: cap on peer-pool growth through DHT discovery (`--max-discovered-peers`).
     max_discovered_peers: Arc<std::sync::atomic::AtomicUsize>,
+    /// Open libp2p connections (ConnectionEstablished minus ConnectionClosed).
+    connection_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Clone for Communerd {
@@ -419,6 +421,7 @@ impl Clone for Communerd {
             registration_task: Arc::clone(&self.registration_task),
             registration_state: Arc::clone(&self.registration_state),
             max_discovered_peers: Arc::clone(&self.max_discovered_peers),
+            connection_count: Arc::clone(&self.connection_count),
         }
     }
 }
@@ -473,6 +476,7 @@ impl Communerd {
             registration_task: Arc::new(OnceLock::new()),
             registration_state: Arc::new(RegistrationState::default()),
             max_discovered_peers: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            connection_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -899,9 +903,17 @@ impl Communerd {
                         "communerd: DHT record PUT failed"
                     );
                 }
-                NetworkEvent::Connected { .. }
-                | NetworkEvent::Disconnected { .. }
-                | NetworkEvent::Identified { .. }
+                NetworkEvent::Connected { .. } => {
+                    communerd
+                        .connection_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                NetworkEvent::Disconnected { .. } => {
+                    communerd
+                        .connection_count
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                NetworkEvent::Identified { .. }
                 | NetworkEvent::PingSuccess { .. }
                 | NetworkEvent::DhtBootstrapComplete
                 | NetworkEvent::DhtPeerDiscoveredByCapability { .. }
@@ -1286,6 +1298,27 @@ impl Communerd {
             }
         }
         cmd_tx.send(SwarmCommand::Bootstrap).map_err(|_| closed())?;
+        // Discover before publishing: the shared `/peers/v1` key is
+        // last-writer-wins per storing node, so reading remote stores before
+        // this round's PUT lands keeps other peers' records visible.
+        cmd_tx
+            .send(SwarmCommand::GetRecord {
+                key: req.peers_key(),
+            })
+            .map_err(|_| closed())?;
+        if self
+            .connection_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            // A PUT with no connected peer always fails quorum; wait for a dial
+            // to land (or a peer to dial us) instead of logging a failure.
+            tracing::debug!(
+                component = "communerd",
+                "communerd: no libp2p connections yet; deferring self-registration"
+            );
+            return Ok(());
+        }
         if schedule.should_put(confirmed) {
             let record = req.signed_record(
                 peer_id,
@@ -1296,11 +1329,6 @@ impl Communerd {
             schedule.put_issued();
             tracing::info!(component = "communerd", peer = %peer_id, multiaddr = %my_multiaddr, "communerd: self-registration published");
         }
-        cmd_tx
-            .send(SwarmCommand::GetRecord {
-                key: req.peers_key(),
-            })
-            .map_err(|_| closed())?;
         Ok(())
     }
 
