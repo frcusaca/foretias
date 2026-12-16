@@ -129,7 +129,7 @@ foretias verify-with-proof --message "hello world" --foretis '{"chronon_number":
 
 ### inspect-attestations
 
-Offline verification of external attestations in a persisted calendar. Re-runs signature, hash, and echo verification on every `ExternalAttestation`. Exits 0 if all valid, 1 if any invalid.
+Offline check of external attestations in a persisted calendar. For every `ExternalAttestation` it checks the attester TBID against the stamp and the stored attester tick, and verifies the attester's stamp signature against that stored tick's `public_key`. The stamped content and the attester's chain are not re-checkable offline (reported as `content=not-re-checkable-offline`). Exits 0 if all valid, 1 if any invalid.
 
 ```bash
 foretias inspect-attestations --calendar /tmp/cal/calendar.json

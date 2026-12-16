@@ -209,7 +209,10 @@ foretias inspect-attestations --calendar /tmp/foretias-cal/<TBID_HEX>.json
 Total attestations: 0
 Valid:              0
 Invalid:            0
+Note: each signature is checked against the attester tick stored with it; the attester's chain and the stamped content are not re-checkable offline.
 ```
+
+Each attestation line has the form `tick=<local> attester=<TBID_HEX> attester_tick=<n> stamp_chronon=<m> sig=VALID content=not-re-checkable-offline`.
 
 A lone server has no peers, so it has no external attestations yet — that changes in Section 2. The saved calendar can also be served read-only:
 
