@@ -140,7 +140,8 @@ enum Commands {
     ///
     /// Output (stdout, one JSON object): {"tbid": hex, "tbn": str, "tick_count": u64,
     /// "peer_count": usize, "p2p_enabled": bool, "dormant": bool}. `peer_count` is
-    /// the size of the server's Communerd peer pool (0 when P2P is not enabled).
+    /// the size of the server's Communerd peer pool: configured --peer entries plus
+    /// DHT-discovered peers, not live connections (0 when P2P is not enabled).
     /// Exits non-zero when the server cannot be reached.
     Status {
         /// Server address (the Noise JSON-RPC --addr of `serve`, not the libp2p port)

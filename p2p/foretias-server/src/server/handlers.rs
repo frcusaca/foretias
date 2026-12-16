@@ -4,7 +4,9 @@ use super::jsonrpc::{self, JsonRpcResponse};
 use super::TimeFamilyServer;
 use crate::metrics::MetricField;
 use foretias_core::error::NodeError;
-use foretias_core::foretias::clean_auth::{CleanAuthenticated, UnverifiedSignatureEnvelope};
+use foretias_core::foretias::clean_auth::{
+    CleanAuthError, CleanAuthenticated, UnverifiedSignatureEnvelope,
+};
 use foretias_core::foretias::tick::{CalendarLookup, ChrononRecord, ForetisRecord};
 use foretias_core::foretias::types::Tbid;
 
@@ -308,10 +310,29 @@ fn try_local_verify(
 }
 
 /// Verdict of checking a foreign-TBID stamp against its owner's authenticated chronon.
+#[derive(Debug)]
 enum CrossNodeVerdict {
     Valid,
     /// The owner's chronon was authenticated but the stamp does not verify against it.
     Invalid(String),
+}
+
+impl CrossNodeVerdict {
+    /// Map the stamp gate's result to a verdict.
+    ///
+    /// Only a signature/content-hash failure is a `false` verdict; any other gate
+    /// failure means no verdict could be reached and is reported as an error.
+    fn from_gate(
+        gate: Result<CleanAuthenticated<ForetisRecord>, CleanAuthError>,
+    ) -> Result<Self, NodeError> {
+        match gate {
+            Ok(_) => Ok(Self::Valid),
+            Err(e @ CleanAuthError::InvalidSignature) => Ok(Self::Invalid(e.to_string())),
+            Err(e) => Err(NodeError::Internal(format!(
+                "stamp could not be checked against the owner's chronon: {e}"
+            ))),
+        }
+    }
 }
 
 /// Build the JSON-RPC response for a cross-node verify attempt.
@@ -449,18 +470,19 @@ async fn cross_node_verify(
         })?;
 
     let crypto = server.chronomatter().crypto_server();
-    Ok(
-        match unproc_foretis.into_clean_authenticated(crypto.as_ref(), content, &chronon) {
-            Ok(_) => CrossNodeVerdict::Valid,
-            Err(e) => CrossNodeVerdict::Invalid(e.to_string()),
-        },
-    )
+    CrossNodeVerdict::from_gate(unproc_foretis.into_clean_authenticated(
+        crypto.as_ref(),
+        content,
+        &chronon,
+    ))
 }
 
 /// Handle `get_calendar_slice`.
 ///
-/// Params: `cal_chronon_start` (alias `cal_tick_start`), `count`, and optional
-/// `tbid` (hex). Without `tbid`, or with this server's own TBID, the slice comes
+/// Params: `cal_chronon_start` (alias `cal_tick_start`), `count`, optional
+/// `latest` (bool: when true, ignore the start and return the newest `count`
+/// records, oldest first), and optional `tbid` (hex). Without `tbid`, or with
+/// this server's own TBID, the slice comes
 /// from the local calendar. With a foreign `tbid` the slice is fetched from that
 /// TBID's owner through `CommunerdetteLine` (Take 3 inbound gate); when that is
 /// impossible the response is a JSON-RPC error, never another TBID's records.
@@ -488,6 +510,19 @@ pub async fn handle_get_calendar_slice(
         );
     }
 
+    let latest = match params.get("latest") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return resp_error(
+                server,
+                id,
+                jsonrpc::INVALID_PARAMS,
+                "invalid 'latest' (bool)".into(),
+            )
+        }
+    };
+
     let requested_tbid = match params.get("tbid") {
         None | Some(Value::Null) => None,
         Some(v) => match v.as_str().map(Tbid::from_hex) {
@@ -503,13 +538,31 @@ pub async fn handle_get_calendar_slice(
         },
     };
     if let Some(tbid) = requested_tbid.filter(|t| *t != server.tbid()) {
+        if latest {
+            // CommunerdetteLine has no "latest" request yet; refuse rather than guess.
+            return resp_error(
+                server,
+                id,
+                jsonrpc::INVALID_PARAMS,
+                "'latest' is only supported for this server's own calendar".into(),
+            );
+        }
         return foreign_calendar_slice(server, id, tbid, cal_chronon_start, count).await;
     }
 
     let calendar = server.calendar().inner();
     let cal = calendar.read();
+    let start = if latest {
+        match cal.latest() {
+            // Chronons start at 1; the newest `count` records end at `newest`.
+            Some(newest) => newest.saturating_sub(count.saturating_sub(1) as u64).max(1),
+            None => return resp_success(server, id, Value::Array(Vec::new())),
+        }
+    } else {
+        cal_chronon_start
+    };
     let records = cal
-        .get(cal_chronon_start, count)
+        .get(start, count)
         .map_err(|e| NodeError::Internal(format!("calendar lookup failed: {e}")));
 
     match records {
@@ -710,8 +763,9 @@ pub fn handle_authenticated_ping(server: &TimeFamilyServer, params: Value) -> Js
 /// Handle `status`.
 ///
 /// Result: `{ "tbid": hex, "tbn": str, "tick_count": u64, "peer_count": usize,
-/// "p2p_enabled": bool, "dormant": bool }`. `peer_count` is the number of peers
-/// in Communerd's peer pool (0 when P2P is not enabled).
+/// "p2p_enabled": bool, "dormant": bool }`. `peer_count` is the size of Communerd's
+/// peer pool: configured `--peer` entries plus DHT-discovered peers (0 when P2P is
+/// not enabled). It is not a count of live connections.
 pub async fn handle_status(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse {
     let id = params.get("id").cloned();
     let peer_count = match server.communerd() {
@@ -3046,5 +3100,54 @@ mod tests {
         assert_eq!(result["peer_count"], Value::from(0));
         assert_eq!(result["p2p_enabled"], Value::Bool(false));
         assert!(result["tick_count"].is_u64());
+    }
+
+    #[test]
+    fn cross_node_verdict_only_signature_failure_is_false() {
+        assert!(matches!(
+            CrossNodeVerdict::from_gate(Err(CleanAuthError::InvalidSignature)),
+            Ok(CrossNodeVerdict::Invalid(_))
+        ));
+        assert!(CrossNodeVerdict::from_gate(Err(CleanAuthError::ChainBreak)).is_err());
+        assert!(CrossNodeVerdict::from_gate(Err(CleanAuthError::NotYetImplemented)).is_err());
+    }
+
+    #[tokio::test]
+    async fn handle_get_calendar_slice_latest_returns_newest_records() {
+        let server = make_server();
+        for i in 0..4u8 {
+            handle_stamp(&server, serde_json::json!({"content": hex::encode([i])}));
+        }
+        let newest = server.current_tick();
+        let params = serde_json::json!({"latest": true, "count": 2});
+        let result = handle_get_calendar_slice(&server, params)
+            .await
+            .result
+            .expect("latest slice must succeed");
+        let records: Vec<ChrononRecord> = serde_json::from_value(result).expect("records");
+        let chronons: Vec<u64> = records.iter().map(|r| *r.chronon_number()).collect();
+        assert_eq!(chronons, vec![newest - 1, newest]);
+    }
+
+    #[tokio::test]
+    async fn handle_get_calendar_slice_latest_on_empty_calendar_is_empty() {
+        let server = make_server();
+        let params = serde_json::json!({"latest": true, "count": 1});
+        let result = handle_get_calendar_slice(&server, params)
+            .await
+            .result
+            .expect("must answer");
+        assert_eq!(result, serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn handle_get_calendar_slice_latest_must_be_bool() {
+        let server = make_server();
+        let params = serde_json::json!({"latest": "yes", "count": 1});
+        let err = handle_get_calendar_slice(&server, params)
+            .await
+            .error
+            .expect("non-bool latest must error");
+        assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
 }
