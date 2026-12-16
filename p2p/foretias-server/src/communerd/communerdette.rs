@@ -3885,9 +3885,9 @@ mod tests {
     }
 
     fn latest_fixture(
+        tbid: Tbid,
         records: Vec<ChrononRecord>,
-    ) -> (Arc<ConfigurableMockHost>, CommunerdetteExecutor, Tbid) {
-        let tbid = Tbid::from_raw([0u8; 96]);
+    ) -> (Arc<ConfigurableMockHost>, CommunerdetteExecutor) {
         let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
             foretias_core::crypto_server::new_software(
                 foretias_core::crypto_server::ForetiasCurve::Ed25519,
@@ -3901,13 +3901,14 @@ mod tests {
         ))));
         host.set_calendar_response(records);
         let executor = CommunerdetteExecutor::new(host.clone(), tbid, crypto, clock, None);
-        (host, executor, tbid)
+        (host, executor)
     }
 
     #[tokio::test]
     async fn execute_latest_chronon_asks_target_tbid_and_gates_reply() {
-        let tbid = Tbid::from_raw([0u8; 96]);
-        let (host, executor, _) = latest_fixture(vec![make_test_chronon_record(&tbid, 1)]);
+        // Real dual-key-signed genesis: an unsigned fixture no longer passes the gate (R8).
+        let (tbid, chain) = real_chain(1);
+        let (host, executor) = latest_fixture(tbid, chain);
         let record = Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5))
             .await
             .expect("gated genesis record");
@@ -3916,6 +3917,27 @@ mod tests {
             *host.latest_requests.lock(),
             vec![(tbid.to_hex(), 1)],
             "the request must name the line's own target TBID and ask for one record"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_latest_chronon_rejects_unauthenticated_legacy_genesis() {
+        // R8 through the latest-chronon path: an unsigned tb_version 0 genesis
+        // claiming the target TBID must not become CleanAuthenticated.
+        let tbid = Tbid::from_raw([0u8; 96]);
+        let (_, executor) = latest_fixture(tbid, vec![make_test_chronon_record(&tbid, 1)]);
+        let result =
+            Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5)).await;
+        assert!(
+            matches!(
+                result,
+                Err(CommunerdetteError::CleanAuth(
+                    foretias_core::foretias::clean_auth::CleanAuthError::GenesisRejected(
+                        foretias_core::foretias::clean_auth::GenesisRejection::LegacyUnauthenticated
+                    )
+                ))
+            ),
+            "got {result:?}"
         );
     }
 
@@ -3929,7 +3951,7 @@ mod tests {
                 make_test_chronon_record(&tbid, 2),
             ],
         ] {
-            let (_, executor, _) = latest_fixture(records);
+            let (_, executor) = latest_fixture(tbid, records);
             let result =
                 Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5)).await;
             assert!(
@@ -3942,7 +3964,8 @@ mod tests {
     #[tokio::test]
     async fn execute_latest_chronon_rejects_foreign_tbid_record() {
         let other = Tbid::from_raw([7u8; 96]);
-        let (_, executor, _) = latest_fixture(vec![make_test_chronon_record(&other, 1)]);
+        let tbid = Tbid::from_raw([0u8; 96]);
+        let (_, executor) = latest_fixture(tbid, vec![make_test_chronon_record(&other, 1)]);
         let result =
             Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5)).await;
         assert!(
