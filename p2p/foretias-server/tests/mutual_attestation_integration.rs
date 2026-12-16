@@ -291,18 +291,24 @@ impl foretias_server::calendar::AttestationTargets for StaticTargets {
 /// each other every chronon; each calendar must record >= 1 external
 /// attestation.
 ///
-/// BLOCKED (verified 2026-12-15) — the run never reaches recording:
+/// BLOCKED (2026-12-15). Observed: every run fails at step 2 with
+/// `TBID <hex> not found in DHT` (cause 1). Causes 2-5 are from code reading
+/// and would surface once cause 1 is fixed:
 /// 1. TBID routing: `CommunerdetteLine` resolves a TBID only through the DHT
 ///    TBID index, which in-process servers without `enable_p2p` + working
-///    registration (Stream A, R2) never populate ("TBID ... not found in DHT").
+///    registration (Stream A, R2) never populate.
 /// 2. `get_chronon(u64::MAX)` ("latest") is not honored by
-///    `handle_get_calendar_slice` (returns an empty slice).
+///    `handle_get_calendar_slice` (it filters `>= start`, so the slice is
+///    empty).
 /// 3. Take 3 gate: `gate_chronon_records` verifies a lone record with
 ///    `prev = None`, which only accepts chronon 1, and genesis with
 ///    `tb_version >= 1` returns `CleanAuthError::NotYetImplemented`; so no
-///    remote `ForetisRecord` can become `CleanAuthenticated` in production.
-/// 4. A stamp consumes a chronon number that never gets a calendar record,
-///    so `execute_stamp`'s fetch of the stamp's chronon record is empty.
+///    remote record can become `CleanAuthenticated` in production.
+/// 4. A stamp consumes a chronon number that never gets a tick record, so
+///    `execute_stamp`'s `get(k, 1)` returns the *next* tick (or nothing),
+///    not the tick whose key made the stamp.
+/// 5. `inspect-attestations` re-verifies each attestation against the
+///    serialized local tick, not against what was actually stamped.
 #[tokio::test]
 #[ignore = "blocked: Take 3 gate cannot authenticate non-genesis chronons (tb_version>=1 NotYetImplemented) and TBID routing needs DHT registration (R2)"]
 async fn scheduled_attestation_records_external_attestation() {
