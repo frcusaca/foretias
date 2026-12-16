@@ -232,6 +232,17 @@ impl ForetisRecord {
         &self.time_being_reference_time
     }
 
+    /// Chronon whose `ChrononRecord` holds the key that signed this stamp.
+    ///
+    /// A stamp is its own chronon: `Chronomatter::stamp` advances to chronon `k`,
+    /// generates `k`'s key, signs the stamp with it and emits record `k` (whose
+    /// `chronon_stamp_count` includes the stamp). So the producing record is
+    /// exactly `k` — never `k - 1`. Fetch it by this number and reject any
+    /// record whose `chronon_number` differs.
+    pub fn signing_chronon(&self) -> u64 {
+        self.chronon_number
+    }
+
     /// Returns postcard-encoded canonical bytes for signing (v2 wire format).
     pub fn sig_input_bytes(&self) -> Vec<u8> {
         postcard::to_allocvec(self).expect("postcard serialize ForetisRecord")
@@ -483,16 +494,55 @@ pub fn auto_attestation_blob_with_genesis(
 ) -> Result<(Vec<u8>, [u8; 16]), NodeError> {
     let mut nonce = [0u8; 16];
     random_bytes(&mut nonce)?;
-    let mut blob = Vec::with_capacity(tbid.len() + 8 + 32 + 8 + 32 + genesis_sig.len() + 8 + 16);
-    blob.extend_from_slice(tbid.as_bytes());
+    let blob = genesis_attestation_blob(tbid, tick, pk, genesis_sig, chronon_stamp_count, &nonce);
+    Ok((blob, nonce))
+}
+
+/// Ed25519 signature length: the auto-attestation prefix of a genesis foretis.
+pub const ED25519_SIG_LEN: usize = 64;
+
+/// TBID V1 dual-key signature length: Ed25519 (64) ‖ SLH-DSA-SHA2-256f (49 856).
+pub const TBID_V1_SIG_LEN: usize = crate::core::bindings::FORETIAS_TBID_V1_SIG_BYTES as usize;
+
+/// Exact length of a `tb_version == 1` genesis `forward_foretis` / `backward_foretis`:
+/// per-chronon Ed25519 auto-attestation signature ‖ TBID dual-key genesis signature.
+pub const GENESIS_FORETIS_LEN: usize = ED25519_SIG_LEN + TBID_V1_SIG_LEN;
+
+/// Message the TBID dual key signs at genesis: `tbid.raw_bytes() ‖ chronon_be ‖ public_key`.
+///
+/// This binds the first per-chronon key to the TBID; it is the only link between
+/// a time being's identity and its chronon chain.
+pub fn genesis_tbid_blob(tbid: &Tbid, chronon_number: u64, public_key: &[u8]) -> Vec<u8> {
+    let raw = tbid.raw_bytes();
+    let mut blob = Vec::with_capacity(raw.len() + 8 + public_key.len());
+    blob.extend_from_slice(&raw);
+    blob.extend_from_slice(&chronon_number.to_be_bytes());
+    blob.extend_from_slice(public_key);
+    blob
+}
+
+/// Message the genesis per-chronon key signs (auto-attestation with embedded genesis sig):
+/// `tbid_hex ‖ tick ‖ pk ‖ tick ‖ pk ‖ genesis_sig ‖ chronon_stamp_count ‖ nonce`.
+pub fn genesis_attestation_blob(
+    tbid_hex: &str,
+    tick: u64,
+    pk: &[u8],
+    genesis_sig: &[u8],
+    chronon_stamp_count: u64,
+    nonce: &[u8],
+) -> Vec<u8> {
+    let mut blob = Vec::with_capacity(
+        tbid_hex.len() + 8 + pk.len() + 8 + pk.len() + genesis_sig.len() + 8 + nonce.len(),
+    );
+    blob.extend_from_slice(tbid_hex.as_bytes());
     blob.extend_from_slice(&tick.to_be_bytes());
     blob.extend_from_slice(pk);
     blob.extend_from_slice(&tick.to_be_bytes());
     blob.extend_from_slice(pk);
     blob.extend_from_slice(genesis_sig);
     blob.extend_from_slice(&chronon_stamp_count.to_be_bytes());
-    blob.extend_from_slice(&nonce);
-    Ok((blob, nonce))
+    blob.extend_from_slice(nonce);
+    blob
 }
 
 /// Verify the auto-attestation between two consecutive tick records.
@@ -537,6 +587,18 @@ pub fn verify_pair(
             )
         };
 
+    // Records reach here from the wire: check fixed Ed25519 sizes before
+    // `verify_with`, which slices them as fixed-size arrays.
+    if curr.signature_algorithm == "Ed25519" {
+        let key_ok = prev.public_key.len() == 32 && curr.public_key.len() == 32;
+        let sig_ok = forward_sig.len() == ED25519_SIG_LEN && backward_sig.len() == ED25519_SIG_LEN;
+        if !key_ok || !sig_ok {
+            return Err(NodeError::InvalidInput(
+                "chronon pair has a wrong-length Ed25519 key or signature".into(),
+            ));
+        }
+    }
+
     let forward_valid = crypto.verify_with(
         &prev.public_key,
         &curr.signature_algorithm,
@@ -566,15 +628,16 @@ fn validate_and_split_genesis(
     ),
     NodeError,
 > {
-    const ED25519_SIG_LEN: usize = 64;
-    if forward.len() < ED25519_SIG_LEN {
+    // Exact length: an over-long genesis signature would otherwise reach
+    // `tbid_verify`, whose fixed-size copy is not safe for hostile lengths.
+    if forward.len() != GENESIS_FORETIS_LEN {
         return Err(NodeError::InvalidInput(
-            "forward_foretis too short for genesis split".into(),
+            "forward_foretis is not a genesis foretis (wrong length)".into(),
         ));
     }
-    if backward.len() < ED25519_SIG_LEN {
+    if backward.len() != GENESIS_FORETIS_LEN {
         return Err(NodeError::InvalidInput(
-            "backward_foretis too short for genesis split".into(),
+            "backward_foretis is not a genesis foretis (wrong length)".into(),
         ));
     }
 
@@ -614,11 +677,7 @@ fn verify_genesis(
 
 /// Build the genesis blob: prev_tbid || curr_chronon || curr_public_key.
 fn build_genesis_blob(prev: &ChrononRecord, curr: &ChrononRecord) -> Vec<u8> {
-    let mut genesis_blob = Vec::with_capacity(96 + 8 + curr.public_key.len());
-    genesis_blob.extend_from_slice(&prev.tbid.raw_bytes());
-    genesis_blob.extend_from_slice(&curr.chronon_number.to_be_bytes());
-    genesis_blob.extend_from_slice(&curr.public_key);
-    genesis_blob
+    genesis_tbid_blob(&prev.tbid, curr.chronon_number, &curr.public_key)
 }
 
 /// Build the attestation blob for genesis tick 1.
@@ -1398,5 +1457,103 @@ mod tests {
 
         assert_eq!(record.chronon_number, 1);
         assert_eq!(record.echo, "test");
+    }
+
+    // ── R9: stamp ↔ chronon correspondence ──────────────────────────────
+
+    fn stamp_verifies_under(
+        server: &dyn CryptoServer,
+        foretis: &ForetisRecord,
+        sig: &[u8],
+        record: &ChrononRecord,
+    ) -> bool {
+        server
+            .verify_with(
+                &record.public_key,
+                "Ed25519",
+                &foretis.sig_input_bytes(),
+                sig,
+            )
+            .unwrap_or(false)
+    }
+
+    #[test]
+    fn swarm_kat_stamp_is_signed_by_its_own_chronon_record() {
+        // Captured from a real `serve` swarm: stamp at chronon 79.
+        let kat: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/swarm_recon_kat.json")).expect("kat");
+        let foretis: ForetisRecord =
+            serde_json::from_value(kat["stamp"]["foretis"].clone()).expect("foretis");
+        let sig = hex::decode(kat["stamp"]["signature"].as_str().expect("sig")).expect("hex");
+        let own: ChrononRecord =
+            serde_json::from_value(kat["stamp_chronon_record"].clone()).expect("record");
+        let preceding: ChrononRecord =
+            serde_json::from_value(kat["preceding_chronon_record"].clone()).expect("record");
+        let server = make_server();
+
+        assert_eq!(foretis.signing_chronon(), own.chronon_number);
+        assert_eq!(
+            own.chronon_stamp_count, 1,
+            "the stamp is counted in its own record"
+        );
+        assert!(stamp_verifies_under(&*server, &foretis, &sig, &own));
+        assert!(
+            !stamp_verifies_under(&*server, &foretis, &sig, &preceding),
+            "chronon k-1 must not verify a stamp made at chronon k"
+        );
+    }
+
+    #[test]
+    fn chronomatter_stamp_between_ticks_is_signed_by_its_own_record() {
+        use crate::chronomatter::Chronomatter;
+        use crate::foretias::callbacks::TickObserver;
+        use crate::foretias::types::TickNumber;
+        use parking_lot::Mutex;
+        use std::sync::Arc;
+
+        #[derive(Default)]
+        struct Capture(Mutex<Vec<ChrononRecord>>);
+        impl TickObserver for Capture {
+            fn on_tick_advance(&self, _: TickNumber, _: &[u8], record: &ChrononRecord) {
+                self.0.lock().push(record.clone());
+            }
+        }
+
+        let capture = Arc::new(Capture::default());
+        let server: Arc<dyn CryptoServer> = Arc::from(make_server());
+        let cm = Chronomatter::new(
+            1_000_000_000,
+            Arc::clone(&capture) as _,
+            Arc::clone(&server),
+        )
+        .expect("chronomatter");
+        cm.daemon_tick().expect("tick 1");
+        cm.daemon_tick().expect("tick 2");
+        let stamped = cm.stamp(b"r9".to_vec(), "e".into()).expect("stamp");
+        cm.daemon_tick().expect("tick 4");
+
+        let records = capture.0.lock().clone();
+        let numbers: Vec<u64> = records.iter().map(|r| r.chronon_number).collect();
+        assert_eq!(numbers, vec![1, 2, 3, 4], "a stamp gets a chronon record");
+        let k = stamped.foretis.signing_chronon();
+        assert_eq!(k, 3);
+        let own = &records[2];
+        assert_eq!(own.chronon_number, k);
+        assert_eq!(own.chronon_stamp_count, 1);
+        assert_eq!(records[3].chronon_stamp_count, 0);
+        assert!(stamp_verifies_under(
+            &*server,
+            &stamped.foretis,
+            &stamped.signature_bytes,
+            own
+        ));
+        for other in [&records[1], &records[3]] {
+            assert!(!stamp_verifies_under(
+                &*server,
+                &stamped.foretis,
+                &stamped.signature_bytes,
+                other
+            ));
+        }
     }
 }

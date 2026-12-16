@@ -2498,6 +2498,109 @@ mod tests {
             .expect("make_test_foretis")
     }
 
+    /// Captures the ChrononRecords a real Chronomatter emits.
+    #[derive(Default)]
+    struct RecordCapture(parking_lot::Mutex<Vec<ChrononRecord>>);
+
+    impl foretias_core::foretias::callbacks::TickObserver for RecordCapture {
+        fn on_tick_advance(
+            &self,
+            _: foretias_core::foretias::types::TickNumber,
+            _: &[u8],
+            record: &ChrononRecord,
+        ) {
+            self.0.lock().push(record.clone());
+        }
+    }
+
+    fn real_chronomatter() -> (
+        foretias_core::chronomatter::Chronomatter,
+        Arc<RecordCapture>,
+    ) {
+        let capture = Arc::new(RecordCapture::default());
+        let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
+            foretias_core::crypto_server::new_software(
+                foretias_core::crypto_server::ForetiasCurve::Ed25519,
+            )
+            .expect("libsodium"),
+        );
+        let cm = foretias_core::chronomatter::Chronomatter::new(
+            1_000_000_000,
+            Arc::clone(&capture) as _,
+            crypto,
+        )
+        .expect("chronomatter");
+        (cm, capture)
+    }
+
+    /// A real chain `[1..=n]` (genesis is TBID dual-key signed, tb_version 1).
+    fn real_chain(n: usize) -> (Tbid, Vec<ChrononRecord>) {
+        let (cm, capture) = real_chronomatter();
+        for _ in 0..n {
+            cm.daemon_tick().expect("tick");
+        }
+        let records = capture.0.lock().clone();
+        (cm.tbid(), records)
+    }
+
+    /// A real stamp made as a Chronomatter's first event, so its producing
+    /// record is the genesis. Returns (tbid, genesis record, stamp reply JSON).
+    fn real_genesis_stamp(content: &[u8]) -> (Tbid, ChrononRecord, serde_json::Value) {
+        let (cm, capture) = real_chronomatter();
+        let stamped = cm.stamp(content.to_vec(), "test".into()).expect("stamp");
+        let record = capture.0.lock()[0].clone();
+        let reply = serde_json::json!({
+            "foretis": stamped.foretis(),
+            "signature": hex::encode(stamped.signature_bytes()),
+            "signature_algorithm": stamped.signature_algorithm(),
+        });
+        (cm.tbid(), record, reply)
+    }
+
+    #[test]
+    fn gate_chronon_records_authenticates_real_chain_from_genesis() {
+        // R8: a slice that starts at genesis authenticates end-to-end.
+        let (tbid, chain) = real_chain(12);
+        let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
+            foretias_core::crypto_server::new_software(
+                foretias_core::crypto_server::ForetiasCurve::Ed25519,
+            )
+            .expect("libsodium"),
+        );
+        let executor = CommunerdetteExecutor::new(
+            Arc::new(MockHost {
+                dht_record: None,
+                cached_record: None,
+                swarm_available: false,
+                local_peer_id: None,
+                namespace: "test".to_string(),
+            }),
+            tbid,
+            crypto,
+            Arc::new(SystemClock),
+            None,
+        );
+        let records = executor
+            .gate_chronon_records(chain.clone())
+            .expect("honest chain from genesis must pass the Take 3 gate");
+        assert_eq!(records.len(), 12);
+
+        // A slice that starts mid-chain still has no anchor (unchanged rule).
+        let mid = executor.gate_chronon_records(chain[1..].to_vec());
+        assert!(matches!(mid, Err(CommunerdetteError::CleanAuth(_))));
+
+        // R8: an unsigned tb_version 0 genesis claiming this TBID is not authenticated.
+        let forged = executor.gate_chronon_records(vec![make_test_chronon_record(&tbid, 1)]);
+        assert!(matches!(
+            forged,
+            Err(CommunerdetteError::CleanAuth(
+                foretias_core::foretias::clean_auth::CleanAuthError::GenesisRejected(
+                    foretias_core::foretias::clean_auth::GenesisRejection::LegacyUnauthenticated
+                )
+            ))
+        ));
+    }
+
     #[test]
     fn gate_chronon_records_rejects_chronon_number_zero() {
         let tbid = Tbid::from_raw([0u8; 96]);
@@ -2617,7 +2720,8 @@ mod tests {
 
     #[test]
     fn gate_chronon_records_returns_clean_authenticated_on_valid_genesis() {
-        let target_tbid = Tbid::from_raw([0u8; 96]);
+        // Real dual-key-signed genesis (a junk-signature fixture no longer passes: R8).
+        let (target_tbid, chain) = real_chain(1);
         let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
             foretias_core::crypto_server::new_software(
                 foretias_core::crypto_server::ForetiasCurve::Ed25519,
@@ -2640,8 +2744,7 @@ mod tests {
             None,
         );
 
-        let record = make_test_chronon_record(&target_tbid, 1);
-        let result = executor.gate_chronon_records(vec![record]);
+        let result = executor.gate_chronon_records(chain);
 
         assert!(result.is_ok());
         let records = result.unwrap();
@@ -3689,9 +3792,6 @@ mod tests {
 
     #[tokio::test]
     async fn execute_stamp_produces_clean_authenticated_foretis() {
-        use foretias_core::foretias::types::SignatureAlgorithm;
-
-        let tbid = Tbid::from_raw([0u8; 96]);
         let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
             foretias_core::crypto_server::new_software(
                 foretias_core::crypto_server::ForetiasCurve::Ed25519,
@@ -3701,53 +3801,16 @@ mod tests {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
         let content = b"stamp-test-content" as &[u8];
-        let chronon_number: u64 = 1;
-
-        // v2: sign the postcard-encoded ForetisRecord
-        let content_hash = crypto.sha256(content).expect("sha256");
-
-        let foretis_for_signing = ForetisRecord::builder()
-            .chronon_number(chronon_number)
-            .content_hash(FTByteArray::from(content_hash.bytes))
-            .tbid(tbid)
-            .echo("test".to_string())
-            .tbn("test-tb".to_string())
-            .time_being_reference_time("UE+1000000000ns".to_string())
-            .build()
-            .expect("foretis_for_signing");
-        let sig = crypto
-            .sign_with(
-                &foretis_for_signing.sig_input_bytes(),
-                SignatureAlgorithm::Ed25519,
-            )
-            .expect("sign");
-        let pub_key_bytes = match crypto.public_key() {
-            foretias_core::crypto_server::CryptoPublicKey::Ed25519(k) => k.bytes.to_vec(),
-            _ => panic!("expected Ed25519"),
-        };
-
-        // ChrononRecord whose public_key matches the crypto server — genesis, tb_version=0.
-        let chronon_record = ChrononRecord::builder()
-            .chronon_number(chronon_number)
-            .public_key(FTByteVector::from(pub_key_bytes))
-            .forward_foretis(FTByteVector::from(vec![2u8; 64]))
-            .backward_foretis(FTByteVector::from(vec![3u8; 64]))
-            .aa_nonce(FTByteArray::from([4u8; 16]))
-            .tbid(tbid)
-            .tb_version(0)
-            .build()
-            .expect("chronon_record");
+        // Real stamp made as a Chronomatter's first event: its producing record
+        // is the dual-key-signed genesis, so it passes the R8 genesis gate.
+        let (tbid, chronon_record, reply) = real_genesis_stamp(content);
 
         let host = Arc::new(ConfigurableMockHost::new(Some(make_record(
             "peer-1",
             "127.0.0.1:4002",
         ))));
         host.set_calendar_response(vec![chronon_record]);
-        host.set_stamp_response(serde_json::json!({
-            "foretis": foretis_for_signing,
-            "signature": hex::encode(&sig),
-            "signature_algorithm": "Ed25519",
-        }));
+        host.set_stamp_response(reply);
 
         let executor = CommunerdetteExecutor::new(host, tbid, crypto, clock, None);
         let result = Communerdette::execute_stamp(
@@ -3769,7 +3832,7 @@ mod tests {
             tbid,
             "returned ForetisRecord must carry the target TBID"
         );
-        assert_eq!(*ca.chronon_number(), chronon_number);
+        assert_eq!(*ca.chronon_number(), 1, "a first-event stamp is chronon 1");
         assert!(
             ca.is_authenticated_quickly(),
             "returned ForetisRecord must be authenticated"
@@ -4734,9 +4797,7 @@ mod tests {
     #[tokio::test]
     async fn stamp_chronon_postcard_serialization_produces_correct_content_hash() {
         use foretias_core::foretias::tick::SerializationAlgorithm;
-        use foretias_core::foretias::types::SignatureAlgorithm;
 
-        let tbid = Tbid::from_raw([0u8; 96]);
         let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
             foretias_core::crypto_server::new_software(
                 foretias_core::crypto_server::ForetiasCurve::Ed25519,
@@ -4749,49 +4810,15 @@ mod tests {
         let serialized = SerializationAlgorithm::Postcard
             .serialize(original_content)
             .unwrap();
-        let chronon_number: u64 = 1;
-
-        let content_hash = crypto.sha256(&serialized).expect("sha256");
-        let foretis_for_signing = ForetisRecord::builder()
-            .chronon_number(chronon_number)
-            .content_hash(FTByteArray::from(content_hash.bytes))
-            .tbid(tbid)
-            .echo("test".to_string())
-            .tbn("test-tb".to_string())
-            .time_being_reference_time("UE+1000000000ns".to_string())
-            .build()
-            .expect("foretis_for_signing");
-        let sig = crypto
-            .sign_with(
-                &foretis_for_signing.sig_input_bytes(),
-                SignatureAlgorithm::Ed25519,
-            )
-            .expect("sign");
-        let pub_key_bytes = match crypto.public_key() {
-            foretias_core::crypto_server::CryptoPublicKey::Ed25519(k) => k.bytes.to_vec(),
-            _ => panic!("expected Ed25519"),
-        };
-        let chronon_record = ChrononRecord::builder()
-            .chronon_number(chronon_number)
-            .public_key(FTByteVector::from(pub_key_bytes))
-            .forward_foretis(FTByteVector::from(vec![2u8; 64]))
-            .backward_foretis(FTByteVector::from(vec![3u8; 64]))
-            .aa_nonce(FTByteArray::from([4u8; 16]))
-            .tbid(tbid)
-            .tb_version(0)
-            .build()
-            .expect("chronon_record");
+        // Real stamp made as a Chronomatter's first event (genesis passes R8 gate).
+        let (tbid, chronon_record, reply) = real_genesis_stamp(&serialized);
 
         let host = Arc::new(ConfigurableMockHost::new(Some(make_record(
             "peer-1",
             "127.0.0.1:4002",
         ))));
         host.set_calendar_response(vec![chronon_record]);
-        host.set_stamp_response(serde_json::json!({
-            "foretis": foretis_for_signing,
-            "signature": hex::encode(&sig),
-            "signature_algorithm": "Ed25519",
-        }));
+        host.set_stamp_response(reply);
 
         let executor = CommunerdetteExecutor::new(host, tbid, crypto.clone(), clock, None);
         let result = Communerdette::execute_stamp(
@@ -4815,9 +4842,7 @@ mod tests {
     #[tokio::test]
     async fn stamp_chronon_bincode_serialization_produces_correct_content_hash() {
         use foretias_core::foretias::tick::SerializationAlgorithm;
-        use foretias_core::foretias::types::SignatureAlgorithm;
 
-        let tbid = Tbid::from_raw([0u8; 96]);
         let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
             foretias_core::crypto_server::new_software(
                 foretias_core::crypto_server::ForetiasCurve::Ed25519,
@@ -4830,49 +4855,15 @@ mod tests {
         let serialized = SerializationAlgorithm::Bincode
             .serialize(original_content)
             .unwrap();
-        let chronon_number: u64 = 1;
-
-        let content_hash = crypto.sha256(&serialized).expect("sha256");
-        let foretis_for_signing = ForetisRecord::builder()
-            .chronon_number(chronon_number)
-            .content_hash(FTByteArray::from(content_hash.bytes))
-            .tbid(tbid)
-            .echo("test".to_string())
-            .tbn("test-tb".to_string())
-            .time_being_reference_time("UE+1000000000ns".to_string())
-            .build()
-            .expect("foretis_for_signing");
-        let sig = crypto
-            .sign_with(
-                &foretis_for_signing.sig_input_bytes(),
-                SignatureAlgorithm::Ed25519,
-            )
-            .expect("sign");
-        let pub_key_bytes = match crypto.public_key() {
-            foretias_core::crypto_server::CryptoPublicKey::Ed25519(k) => k.bytes.to_vec(),
-            _ => panic!("expected Ed25519"),
-        };
-        let chronon_record = ChrononRecord::builder()
-            .chronon_number(chronon_number)
-            .public_key(FTByteVector::from(pub_key_bytes))
-            .forward_foretis(FTByteVector::from(vec![2u8; 64]))
-            .backward_foretis(FTByteVector::from(vec![3u8; 64]))
-            .aa_nonce(FTByteArray::from([4u8; 16]))
-            .tbid(tbid)
-            .tb_version(0)
-            .build()
-            .expect("chronon_record");
+        // Real stamp made as a Chronomatter's first event (genesis passes R8 gate).
+        let (tbid, chronon_record, reply) = real_genesis_stamp(&serialized);
 
         let host = Arc::new(ConfigurableMockHost::new(Some(make_record(
             "peer-1",
             "127.0.0.1:4002",
         ))));
         host.set_calendar_response(vec![chronon_record]);
-        host.set_stamp_response(serde_json::json!({
-            "foretis": foretis_for_signing,
-            "signature": hex::encode(&sig),
-            "signature_algorithm": "Ed25519",
-        }));
+        host.set_stamp_response(reply);
 
         let executor = CommunerdetteExecutor::new(host, tbid, crypto.clone(), clock, None);
         let result = Communerdette::execute_stamp(

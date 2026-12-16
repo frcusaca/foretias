@@ -755,7 +755,7 @@ All chunk-handling preserves the type-enforced trust boundary — no raw `Chrono
 
 ### Known Limitations
 
-- `Unprocessed<ChrononRecord>::verify` in `core-engine/src/foretias/clean_auth.rs:269` returns `CleanAuthError::NotYetImplemented` for `tb_version >= 1`. Until PQC genesis verification ships, the full source→mirror dump cannot complete end-to-end; the wire path works but the receiver's chain verifier stubs out. The blocked integration test (`tests/mirror_integration.rs::source_dumps_history_to_mirror`) is `#[ignore]` with that reason.
+- Genesis verification for `tb_version 1` is restored (LOCAL_SWARM_ENABLEMENT R8): the inbound gate checks the TBID dual-key signature over `tbid ‖ 1 ‖ public_key` and the Ed25519 auto-attestation, and rejects unsigned `tb_version 0` genesis records. `tests/mirror_integration.rs::source_dumps_history_to_mirror` runs un-ignored. A slice that does not start at genesis still has no anchor (open protocol decision).
 - `DUMP_CHUNK_SIZE` is currently 1 (the spec target is 64 records or 1 MB). Raised once the verifier ships and chunk-size sweeps are measured.
 
 ### Spec References

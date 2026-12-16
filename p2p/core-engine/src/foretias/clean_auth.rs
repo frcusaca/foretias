@@ -465,6 +465,69 @@ pub enum CleanAuthError {
     SignatureCountMismatch { expected: usize, got: usize },
     /// Signature verification failed for a specific role.
     SignatureVerificationFailed { role: SignerRole, tbid: String },
+    /// A genesis (chronon 1) record could not be authenticated against its TBID.
+    GenesisRejected(GenesisRejection),
+}
+
+/// Why a genesis `ChrononRecord` failed the inbound gate.
+///
+/// A genesis record is authenticated against nothing but its own TBID, so every
+/// structural and cryptographic check has a distinct, matchable reason.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenesisRejection {
+    /// `chronon_number` is not 1.
+    NotChrononOne { chronon_number: u64 },
+    /// `tb_version == 0`: nothing binds the per-chronon key to the TBID.
+    LegacyUnauthenticated,
+    /// `tb_version` is neither 0 nor 1.
+    UnsupportedTbVersion { tb_version: u32 },
+    /// The per-chronon public key is not a 32-byte Ed25519 key.
+    PublicKeyLength { len: usize },
+    /// `forward_foretis` / `backward_foretis` is not exactly
+    /// Ed25519 sig (64) ‖ TBID dual-key sig (49 920).
+    ForetisLength { forward: usize, backward: usize },
+    /// The forward and backward foretis differ; at genesis they must be identical.
+    ForwardBackwardMismatch,
+    /// The TBID dual-key (Ed25519 + SLH-DSA) signature over
+    /// `tbid ‖ chronon_be ‖ public_key` does not verify.
+    TbidSignatureInvalid,
+    /// The per-chronon Ed25519 auto-attestation signature does not verify.
+    AutoAttestationInvalid,
+}
+
+impl std::fmt::Display for GenesisRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            GenesisRejection::NotChrononOne { chronon_number } => {
+                write!(f, "chronon_number {chronon_number} is not 1")
+            }
+            GenesisRejection::LegacyUnauthenticated => write!(
+                f,
+                "tb_version 0 genesis carries no TBID signature and cannot be authenticated"
+            ),
+            GenesisRejection::UnsupportedTbVersion { tb_version } => {
+                write!(f, "unsupported tb_version {tb_version}")
+            }
+            GenesisRejection::PublicKeyLength { len } => {
+                write!(f, "public_key is {len} bytes, expected 32")
+            }
+            GenesisRejection::ForetisLength { forward, backward } => write!(
+                f,
+                "forward/backward foretis are {forward}/{backward} bytes, expected {}",
+                super::tick::GENESIS_FORETIS_LEN
+            ),
+            GenesisRejection::ForwardBackwardMismatch => {
+                write!(f, "forward and backward foretis differ")
+            }
+            GenesisRejection::TbidSignatureInvalid => {
+                write!(f, "TBID dual-key genesis signature invalid")
+            }
+            GenesisRejection::AutoAttestationInvalid => {
+                write!(f, "Ed25519 genesis auto-attestation signature invalid")
+            }
+        }
+    }
 }
 
 impl From<CleanAuthParseError> for CleanAuthError {
@@ -504,6 +567,7 @@ impl std::fmt::Display for CleanAuthError {
                 "signature verification failed for role {:?} tbid {}",
                 role, tbid
             ),
+            CleanAuthError::GenesisRejected(reason) => write!(f, "genesis rejected: {reason}"),
         }
     }
 }
@@ -571,6 +635,13 @@ impl UnverifiedSignatureEnvelope<ChrononRecord> {
     ) -> Result<CleanAuthenticated<ChrononRecord>, CleanAuthError> {
         match prev {
             Some(prev) => {
+                // A link must move forward within one TBID's chain; otherwise a
+                // replayed predecessor (e.g. [genesis, genesis]) would chain to itself.
+                if self.inner.chronon_number <= prev.inner.chronon_number
+                    || self.inner.tbid != prev.inner.tbid
+                {
+                    return Err(CleanAuthError::ChainBreak);
+                }
                 let valid =
                     verify_pair(crypto, &prev.inner.tbid.to_hex(), &prev.inner, &self.inner)
                         .map_err(CleanAuthError::Crypto)?;
@@ -583,15 +654,7 @@ impl UnverifiedSignatureEnvelope<ChrononRecord> {
                 })
             }
             None => {
-                if self.inner.chronon_number != 1 {
-                    return Err(CleanAuthError::ChainBreak);
-                }
-                if self.inner.public_key.is_empty() {
-                    return Err(CleanAuthError::InvalidLength("public_key empty".into()));
-                }
-                if self.inner.tb_version >= 1 {
-                    return Err(CleanAuthError::NotYetImplemented);
-                }
+                authenticate_genesis(crypto, &self.inner)?;
                 Ok(CleanAuthenticated {
                     inner: self.inner,
                     signatures: self.signatures,
@@ -615,6 +678,92 @@ impl UnverifiedSignatureEnvelope<ChrononRecord> {
         crypto: &dyn CryptoServer,
     ) -> Result<CleanAuthenticated<ChrononRecord>, CleanAuthError> {
         self.verify(crypto, None)
+    }
+}
+
+/// Authenticate a genesis record against nothing but its own TBID.
+///
+/// Layout produced by `Chronomatter::build_genesis_with_pqc` (tb_version 1):
+/// - `genesis_sig` = TBID dual-key (Ed25519 ‖ SLH-DSA) signature over
+///   `tbid.raw_bytes() ‖ 1_be ‖ public_key` — binds the first per-chronon key to the TBID;
+/// - `forward_foretis == backward_foretis` = `ed_sig ‖ genesis_sig`, where `ed_sig` is the
+///   genesis per-chronon key (`public_key`) signing
+///   `tbid_hex ‖ 1 ‖ pk ‖ 1 ‖ pk ‖ genesis_sig ‖ chronon_stamp_count ‖ aa_nonce`.
+///
+/// All lengths are checked before any slicing or FFI call: this is a wire-facing gate.
+fn authenticate_genesis(
+    crypto: &dyn CryptoServer,
+    record: &ChrononRecord,
+) -> Result<(), CleanAuthError> {
+    use super::tick::{
+        genesis_attestation_blob, genesis_tbid_blob, ED25519_SIG_LEN, GENESIS_FORETIS_LEN,
+    };
+    use crate::crypto_server::signing_tbid::tbid_verify;
+    use crate::error::CryptoError;
+    use GenesisRejection as R;
+
+    let reject = |reason| Err(CleanAuthError::GenesisRejected(reason));
+
+    if !record.is_genesis() {
+        return reject(R::NotChrononOne {
+            chronon_number: record.chronon_number,
+        });
+    }
+    match record.tb_version {
+        1 => {}
+        0 => return reject(R::LegacyUnauthenticated),
+        tb_version => return reject(R::UnsupportedTbVersion { tb_version }),
+    }
+    if record.public_key.len() != 32 {
+        return reject(R::PublicKeyLength {
+            len: record.public_key.len(),
+        });
+    }
+    let (forward, backward) = (&record.forward_foretis[..], &record.backward_foretis[..]);
+    if forward.len() != GENESIS_FORETIS_LEN || backward.len() != GENESIS_FORETIS_LEN {
+        return reject(R::ForetisLength {
+            forward: forward.len(),
+            backward: backward.len(),
+        });
+    }
+    if forward != backward {
+        return reject(R::ForwardBackwardMismatch);
+    }
+    let (ed_sig, genesis_sig) = forward.split_at(ED25519_SIG_LEN);
+
+    // 1. TBID dual key (both halves) signed the first per-chronon key.
+    let tbid_msg = genesis_tbid_blob(&record.tbid, record.chronon_number, &record.public_key);
+    let tbid_pub = super::types::SignatureBytes::from(record.tbid.raw_bytes().to_vec());
+    let genesis_sig_bytes = super::types::SignatureBytes::from(genesis_sig.to_vec());
+    match tbid_verify(&tbid_pub, &tbid_msg, &genesis_sig_bytes) {
+        Ok(true) => {}
+        // A malformed TBID key is a hostile/invalid identity, not an internal fault.
+        Ok(false) | Err(CryptoError::BadSignature | CryptoError::BadKey) => {
+            return reject(R::TbidSignatureInvalid)
+        }
+        Err(e) => return Err(CleanAuthError::Crypto(NodeError::Crypto(e))),
+    }
+
+    // 2. That per-chronon key signed the genesis auto-attestation.
+    let attest_msg = genesis_attestation_blob(
+        &record.tbid.to_hex(),
+        record.chronon_number,
+        &record.public_key,
+        genesis_sig,
+        record.chronon_stamp_count,
+        &record.aa_nonce[..],
+    );
+    match crypto.verify_with(
+        &record.public_key,
+        &record.signature_algorithm,
+        &attest_msg,
+        ed_sig,
+    ) {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(CryptoError::BadSignature | CryptoError::BadKey) => {
+            reject(R::AutoAttestationInvalid)
+        }
+        Err(e) => Err(CleanAuthError::Crypto(NodeError::Crypto(e))),
     }
 }
 
@@ -1160,5 +1309,423 @@ mod tests {
         let ca: CleanAuthenticated<u32> = cfa.into();
         assert_eq!(*ca.inner(), 99u32);
         assert!(ca.is_authenticated_quickly());
+    }
+}
+
+/// R8 (LOCAL_SWARM_ENABLEMENT_SPEC): the genesis branch of the ChrononRecord
+/// inbound gate. Genesis records here come from the production signer
+/// (`Chronomatter`) and from a KAT captured from a real `serve` swarm.
+#[cfg(test)]
+mod genesis_gate_tests {
+    use std::sync::{Arc, OnceLock};
+
+    use parking_lot::Mutex;
+
+    use super::*;
+    use crate::chronomatter::Chronomatter;
+    use crate::crypto_server::{self, ForetiasCurve};
+    use crate::foretias::callbacks::TickObserver;
+    use crate::foretias::tick::GENESIS_FORETIS_LEN;
+    use crate::foretias::types::TickNumber;
+
+    #[derive(Default)]
+    struct Capture(Mutex<Vec<ChrononRecord>>);
+
+    impl TickObserver for Capture {
+        fn on_tick_advance(&self, _: TickNumber, _: &[u8], record: &ChrononRecord) {
+            self.0.lock().push(record.clone());
+        }
+    }
+
+    fn crypto() -> Arc<dyn CryptoServer> {
+        Arc::from(crypto_server::new_software(ForetiasCurve::Ed25519).expect("libsodium"))
+    }
+
+    /// Run a fresh Chronomatter: optional stamp first, then `ticks` daemon ticks.
+    fn produce(stamp_first: bool, ticks: usize) -> Vec<ChrononRecord> {
+        let capture = Arc::new(Capture::default());
+        let cm = Chronomatter::new(1_000_000_000, Arc::clone(&capture) as _, crypto())
+            .expect("chronomatter");
+        if stamp_first {
+            cm.stamp(b"genesis-by-stamp".to_vec(), "e".into())
+                .expect("stamp");
+        }
+        for _ in 0..ticks {
+            cm.daemon_tick().expect("tick");
+        }
+        let records = capture.0.lock().clone();
+        records
+    }
+
+    /// One honest daemon-produced chain (genesis + 2), shared: SLH-DSA signing is slow.
+    fn honest_chain() -> &'static [ChrononRecord] {
+        static CHAIN: OnceLock<Vec<ChrononRecord>> = OnceLock::new();
+        CHAIN.get_or_init(|| produce(false, 3))
+    }
+
+    fn honest_genesis() -> ChrononRecord {
+        honest_chain()[0].clone()
+    }
+
+    fn gate(record: ChrononRecord) -> Result<CleanAuthenticated<ChrononRecord>, CleanAuthError> {
+        UnverifiedSignatureEnvelope::from_parsed(record)
+            .into_clean_authenticated_genesis(crypto().as_ref())
+    }
+
+    #[track_caller]
+    fn assert_rejected(record: ChrononRecord, expected: GenesisRejection) {
+        match gate(record) {
+            Err(CleanAuthError::GenesisRejected(got)) => assert_eq!(got, expected),
+            Err(other) => panic!("expected GenesisRejected({expected:?}), got {other}"),
+            Ok(_) => panic!("expected GenesisRejected({expected:?}), got Ok"),
+        }
+    }
+
+    fn tamper(f: impl FnOnce(&mut ChrononRecord)) -> ChrononRecord {
+        let mut record = honest_genesis();
+        f(&mut record);
+        record
+    }
+
+    /// Flip one byte at `idx` in BOTH forward and backward foretis (keeps them equal).
+    fn flip_both(record: &mut ChrononRecord, idx: usize) {
+        let mut fwd = record.forward_foretis.to_vec();
+        fwd[idx] ^= 0x01;
+        record.forward_foretis = fwd.clone().into();
+        record.backward_foretis = fwd.into();
+    }
+
+    fn set_both(record: &mut ChrononRecord, bytes: Vec<u8>) {
+        record.forward_foretis = bytes.clone().into();
+        record.backward_foretis = bytes.into();
+    }
+
+    #[test]
+    fn chronomatter_genesis_is_dual_key_version_1() {
+        let genesis = honest_genesis();
+        assert!(genesis.is_genesis());
+        assert_eq!(genesis.tb_version, 1);
+        assert_eq!(genesis.public_key.len(), 32);
+        assert_eq!(genesis.forward_foretis.len(), GENESIS_FORETIS_LEN);
+        assert_eq!(genesis.forward_foretis, genesis.backward_foretis);
+    }
+
+    #[test]
+    fn honest_daemon_genesis_authenticates_and_anchors_the_chain() {
+        let chain = honest_chain();
+        let genesis = gate(chain[0].clone()).expect("honest genesis must authenticate");
+        assert_eq!(*genesis.tbid(), chain[0].tbid);
+        let second = UnverifiedSignatureEnvelope::from_parsed(chain[1].clone())
+            .into_clean_authenticated(crypto().as_ref(), &genesis)
+            .expect("tick 2 chains to genesis");
+        UnverifiedSignatureEnvelope::from_parsed(chain[2].clone())
+            .into_clean_authenticated(crypto().as_ref(), &second)
+            .expect("tick 3 chains to tick 2");
+    }
+
+    #[test]
+    fn honest_stamp_genesis_authenticates() {
+        // A stamp as the first event makes the genesis with chronon_stamp_count 1,
+        // which is inside the signed auto-attestation blob.
+        let records = produce(true, 0);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].chronon_stamp_count, 1);
+        gate(records[0].clone()).expect("stamp-made genesis must authenticate");
+    }
+
+    #[test]
+    fn swarm_kat_genesis_chain_authenticates() {
+        // Records produced by real `foretias serve` processes: catches a layout
+        // mistake shared by the in-crate signer and verifier.
+        let kat: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/swarm_recon_kat.json")).expect("kat");
+        let chain: Vec<ChrononRecord> =
+            serde_json::from_value(kat["chain"].clone()).expect("kat chain");
+        let mut prev = gate(chain[0].clone()).expect("KAT genesis must authenticate");
+        for record in &chain[1..] {
+            prev = UnverifiedSignatureEnvelope::from_parsed(record.clone())
+                .into_clean_authenticated(crypto().as_ref(), &prev)
+                .expect("KAT chain link");
+        }
+    }
+
+    #[test]
+    fn rejects_tampered_public_key() {
+        let record = tamper(|r| {
+            let mut pk = r.public_key.to_vec();
+            pk[0] ^= 0x01;
+            r.public_key = pk.into();
+        });
+        assert_rejected(record, GenesisRejection::TbidSignatureInvalid);
+    }
+
+    #[test]
+    fn rejects_tampered_tbid_ed25519_half() {
+        let record = tamper(|r| {
+            let mut raw = r.tbid.raw_bytes();
+            raw[0] ^= 0x01;
+            r.tbid = Tbid::from_raw(raw);
+        });
+        assert_rejected(record, GenesisRejection::TbidSignatureInvalid);
+    }
+
+    #[test]
+    fn rejects_tampered_tbid_slh_dsa_half() {
+        // The Ed25519 half of the TBID still verifies; only SLH-DSA catches this.
+        let record = tamper(|r| {
+            let mut raw = r.tbid.raw_bytes();
+            raw[40] ^= 0x01;
+            r.tbid = Tbid::from_raw(raw);
+        });
+        assert_rejected(record, GenesisRejection::TbidSignatureInvalid);
+    }
+
+    #[test]
+    fn rejects_genesis_of_another_tbid() {
+        // A valid genesis relabelled with a different (real) TBID.
+        let other = produce(false, 1);
+        let record = tamper(|r| r.tbid = other[0].tbid);
+        assert_rejected(record, GenesisRejection::TbidSignatureInvalid);
+    }
+
+    #[test]
+    fn rejects_tampered_tbid_signature_ed25519_part() {
+        let record = tamper(|r| flip_both(r, ED25519_OFFSET + 3));
+        assert_rejected(record, GenesisRejection::TbidSignatureInvalid);
+    }
+
+    #[test]
+    fn rejects_tampered_tbid_signature_slh_dsa_part() {
+        let record = tamper(|r| flip_both(r, GENESIS_FORETIS_LEN - 1));
+        assert_rejected(record, GenesisRejection::TbidSignatureInvalid);
+    }
+
+    #[test]
+    fn rejects_tampered_auto_attestation_signature() {
+        let record = tamper(|r| flip_both(r, 5));
+        assert_rejected(record, GenesisRejection::AutoAttestationInvalid);
+    }
+
+    #[test]
+    fn rejects_tampered_stamp_count_and_nonce() {
+        let record = tamper(|r| r.chronon_stamp_count += 1);
+        assert_rejected(record, GenesisRejection::AutoAttestationInvalid);
+        let record = tamper(|r| {
+            let mut nonce = *r.aa_nonce;
+            nonce[0] ^= 0x01;
+            r.aa_nonce = nonce.into();
+        });
+        assert_rejected(record, GenesisRejection::AutoAttestationInvalid);
+    }
+
+    /// Offset of the TBID dual-key signature inside a genesis foretis.
+    const ED25519_OFFSET: usize = crate::foretias::tick::ED25519_SIG_LEN;
+
+    #[test]
+    fn rejects_truncated_genesis_signature() {
+        let record = tamper(|r| {
+            let mut fwd = r.forward_foretis.to_vec();
+            fwd.pop();
+            set_both(r, fwd);
+        });
+        let len = GENESIS_FORETIS_LEN - 1;
+        assert_rejected(
+            record,
+            GenesisRejection::ForetisLength {
+                forward: len,
+                backward: len,
+            },
+        );
+        assert_rejected(
+            tamper(|r| set_both(r, Vec::new())),
+            GenesisRejection::ForetisLength {
+                forward: 0,
+                backward: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn rejects_over_long_genesis_signature_without_panicking() {
+        for extra in [1usize, 100_000] {
+            let record = tamper(|r| {
+                let mut fwd = r.forward_foretis.to_vec();
+                fwd.extend(std::iter::repeat_n(0u8, extra));
+                set_both(r, fwd);
+            });
+            let len = GENESIS_FORETIS_LEN + extra;
+            assert_rejected(
+                record,
+                GenesisRejection::ForetisLength {
+                    forward: len,
+                    backward: len,
+                },
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_forward_backward_mismatch() {
+        let record = tamper(|r| {
+            let mut bwd = r.backward_foretis.to_vec();
+            bwd[GENESIS_FORETIS_LEN - 1] ^= 0x01;
+            r.backward_foretis = bwd.into();
+        });
+        assert_rejected(record, GenesisRejection::ForwardBackwardMismatch);
+    }
+
+    #[test]
+    fn rejects_legacy_version_0_genesis() {
+        // Nothing in a tb_version 0 genesis binds its key to the TBID.
+        let record = tamper(|r| r.tb_version = 0);
+        assert_rejected(record, GenesisRejection::LegacyUnauthenticated);
+    }
+
+    #[test]
+    fn rejects_unknown_tb_version() {
+        let record = tamper(|r| r.tb_version = 2);
+        assert_rejected(
+            record,
+            GenesisRejection::UnsupportedTbVersion { tb_version: 2 },
+        );
+    }
+
+    #[test]
+    fn rejects_non_genesis_chronon_number() {
+        let record = tamper(|r| r.chronon_number = 2);
+        assert_rejected(
+            record,
+            GenesisRejection::NotChrononOne { chronon_number: 2 },
+        );
+        assert_rejected(
+            honest_chain()[1].clone(),
+            GenesisRejection::NotChrononOne { chronon_number: 2 },
+        );
+    }
+
+    #[test]
+    fn rejects_wrong_public_key_length() {
+        let record = tamper(|r| r.public_key = vec![0u8; 31].into());
+        assert_rejected(record, GenesisRejection::PublicKeyLength { len: 31 });
+        let record = tamper(|r| r.public_key = Vec::new().into());
+        assert_rejected(record, GenesisRejection::PublicKeyLength { len: 0 });
+    }
+
+    #[test]
+    fn hostile_signature_algorithm_is_rejected_without_panicking() {
+        let ids = [
+            "Ed25519",
+            "SPHINCS+-SHA2-128s-simple",
+            "Dilithium3",
+            "SPHINCS+-SHA2-256f-simple",
+            "SLH-DSA",
+            "",
+            "garbage",
+        ];
+        for id in ids {
+            let record = tamper(|r| r.signature_algorithm = id.to_string());
+            let result = std::panic::catch_unwind(|| gate(record));
+            let Ok(result) = result else {
+                panic!("signature_algorithm {id:?} panicked the genesis gate");
+            };
+            if id == "Ed25519" {
+                assert!(result.is_ok());
+            } else {
+                assert!(
+                    result.is_err(),
+                    "signature_algorithm {id:?} must be rejected"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hostile_mid_chain_lengths_are_rejected_without_panicking() {
+        // The chain step (verify_pair) must length-check before verify_with
+        // slices fixed-size keys/signatures.
+        let chain = honest_chain();
+        let genesis = gate(chain[0].clone()).expect("genesis");
+        let cases: [fn(&mut ChrononRecord); 3] = [
+            |r| r.public_key = vec![1u8; 31].into(),
+            |r| r.forward_foretis = vec![1u8; 10].into(),
+            |r| r.backward_foretis = Vec::new().into(),
+        ];
+        for (i, mutate) in cases.iter().enumerate() {
+            let mut record = chain[1].clone();
+            mutate(&mut record);
+            let result = std::panic::catch_unwind(|| {
+                UnverifiedSignatureEnvelope::from_parsed(record)
+                    .into_clean_authenticated(crypto().as_ref(), &genesis)
+            });
+            let Ok(result) = result else {
+                panic!("hostile case {i} panicked the chain gate");
+            };
+            assert!(result.is_err(), "hostile case {i} must be rejected");
+        }
+    }
+
+    #[test]
+    fn replayed_genesis_as_second_record_is_rejected() {
+        let chain = honest_chain();
+        let genesis = gate(chain[0].clone()).expect("genesis");
+        let replay = UnverifiedSignatureEnvelope::from_parsed(chain[0].clone())
+            .into_clean_authenticated(crypto().as_ref(), &genesis);
+        assert!(replay.is_err(), "[genesis, genesis] must not chain");
+    }
+
+    /// Verify `[genesis, 2, .., N]` the way Communerdette's Take 3 gate does
+    /// (`verify(None)` for the first record, then `into_clean_authenticated(prev)`).
+    fn gate_chain(crypto: &dyn CryptoServer, chain: &[ChrononRecord]) {
+        let mut prev: Option<CleanAuthenticated<ChrononRecord>> = None;
+        for record in chain {
+            let envelope = UnverifiedSignatureEnvelope::from_parsed(record.clone());
+            let clean = envelope
+                .verify(crypto, prev.as_ref())
+                .expect("honest chain link");
+            prev = Some(clean);
+        }
+    }
+
+    #[test]
+    fn honest_chain_from_genesis_passes_the_gate_sequence() {
+        gate_chain(crypto().as_ref(), &produce(true, 20));
+    }
+
+    /// Cost of a fetch-from-genesis interim (mid-chain anchoring is an open
+    /// protocol decision): dual-key genesis + (N-1) `verify_pair`.
+    /// Run: `cargo test -p foretias-core --release --lib -- --ignored --nocapture chain_gate_timing`
+    #[test]
+    #[ignore = "timing measurement, not a correctness test"]
+    fn chain_gate_timing() {
+        let crypto = crypto();
+        let genesis = honest_genesis();
+        let start = std::time::Instant::now();
+        const GENESIS_RUNS: u32 = 20;
+        for _ in 0..GENESIS_RUNS {
+            gate(genesis.clone()).expect("genesis");
+        }
+        println!(
+            "genesis gate (dual-key + Ed25519): {:?} per record",
+            start.elapsed() / GENESIS_RUNS
+        );
+        for n in [1_000usize, 10_000] {
+            let chain = produce(false, n);
+            let start = std::time::Instant::now();
+            gate_chain(crypto.as_ref(), &chain);
+            println!("chain of {n} records from genesis: {:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn verify_pair_rejects_over_long_genesis_without_panicking() {
+        // verify_pair's own genesis branch (curr.chronon_number == 1) must also
+        // length-check before handing bytes to the dual-key verifier.
+        let record = tamper(|r| {
+            let mut fwd = r.forward_foretis.to_vec();
+            fwd.extend(std::iter::repeat_n(0u8, 100_000));
+            set_both(r, fwd);
+        });
+        let result = verify_pair(crypto().as_ref(), &record.tbid.to_hex(), &record, &record);
+        assert!(result.is_err(), "over-long genesis must be an error");
     }
 }

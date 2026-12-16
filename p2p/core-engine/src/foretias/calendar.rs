@@ -275,13 +275,14 @@ impl Calendar {
     ///
     /// Both inputs must have passed the Take 3 inbound gate (hence the
     /// `CleanAuthenticated` types): `attester_foretis` is the remote TBID's
-    /// stamp and `attester_tick` is the remote's recorded tick at stamping
-    /// time. A stamp consumes its own chronon number, which never gets a
-    /// tick record, so the tick is at or before the stamp's chronon.
+    /// stamp and `attester_tick` is the remote's chronon record whose key
+    /// signed it. A stamp is its own chronon (it produces that chronon's
+    /// record), so the tick's number must equal
+    /// `ForetisRecord::signing_chronon()` exactly.
     ///
     /// # Errors
     /// Returns `NodeError::InvalidInput` when the stamp and tick disagree on
-    /// TBID, when the tick is later than the stamp, when the attester is this calendar's own TBID, or when
+    /// TBID, when the tick is not the stamp's own chronon, when the attester is this calendar's own TBID, or when
     /// the stamp carries no gate-verified signature. Returns
     /// `NodeError::Internal` when `local_chronon` is not in this calendar.
     #[must_use = "recording an attestation may fail; the error must be handled"]
@@ -299,9 +300,9 @@ impl Calendar {
                 "attester stamp and attester tick have different TBIDs".into(),
             ));
         }
-        if tick.chronon_number > foretis.chronon_number {
+        if tick.chronon_number != foretis.signing_chronon() {
             return Err(NodeError::InvalidInput(
-                "attester tick is later than the attester stamp".into(),
+                "attester tick is not the chronon that signed the attester stamp".into(),
             ));
         }
         if foretis.tbid == self.tbid {
@@ -955,19 +956,20 @@ mod tests {
     }
 
     #[test]
-    fn record_external_attestation_accepts_tick_before_stamp() {
-        // Stamps consume their own chronon number; the attester's recorded
-        // tick at stamping time precedes it.
+    fn record_external_attestation_rejects_tick_before_stamp() {
+        // R9: a stamp at chronon k is signed by chronon k's key, and record k
+        // exists (the stamp produced it). Chronon k-1's record did not sign
+        // it and is not evidence for it.
         let mut cal = local_calendar();
         let remote = Tbid::from_raw([0x22; 96]);
-        cal.record_external_attestation(
+        let result = cal.record_external_attestation(
             2,
             &remote_stamp(remote, 40, true),
             &remote_tick(remote, 39),
             0,
-        )
-        .expect("record");
-        assert_eq!(cal.tick_at(2).unwrap().external_attestations.len(), 1);
+        );
+        assert!(matches!(result, Err(NodeError::InvalidInput(_))));
+        assert!(cal.tick_at(2).unwrap().external_attestations.is_empty());
     }
 
     #[test]
