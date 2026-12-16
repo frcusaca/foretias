@@ -1156,12 +1156,13 @@ async fn toppoli_l2_verified() {
 /// Peer 0 stamps content via peer 1's server, verifies the ForetisRecord response
 /// is valid and contains the correct content hash.
 ///
-/// Fails today (it used to pass by only logging the failure): Toppoli peers
-/// never DHT-register, so `line.stamp` cannot resolve peer 1's TBID ("TBID ...
-/// not found in DHT"). Past routing, the stamp gate fetches the stamp's
-/// mid-chain chronon as a one-record slice, which hits D1.
+/// Fails today (it used to pass by only logging the failure). Observed:
+/// Toppoli peers never DHT-register, so `line.stamp` cannot resolve peer 1's
+/// TBID ("TBID ... not found in DHT"). Expected next, once routed: the stamp
+/// gate fetches the stamp's mid-chain chronon as a one-record slice, which
+/// fails the D1 first-record rule (`ChainBreak`, as seen in swarm_cli stage c).
 #[tokio::test]
-#[ignore = "blocked: Toppoli peers have no TBID routing (no DHT registration); then D1: slice anchoring (LOCAL_SWARM_ENABLEMENT_SPEC §5)"]
+#[ignore = "blocked: Toppoli peers have no TBID routing (no DHT registration, observed); D1: slice anchoring (LOCAL_SWARM_ENABLEMENT_SPEC §5) expected next"]
 async fn toppoli_l3_stamp() {
     let f = ToppliLivenessTest::setup(2).await;
 

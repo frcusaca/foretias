@@ -53,16 +53,16 @@ foretias serve --addr 127.0.0.1:4001 \
 # With persistence
 foretias serve --addr 127.0.0.1:4001 --persist-path /tmp/cal
 
-# Dormant (verify-only) mode
-foretias serve --addr 127.0.0.1:4001 --start-dormant --persist-path /tmp/cal
+# Dormant (verify-only) mode: --persist-path is the saved calendar FILE
+foretias serve --addr 127.0.0.1:4001 --start-dormant --persist-path /tmp/cal/<TBID_HEX>.json
 ```
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--addr`, `-a` | `127.0.0.1:4001` | Listen address |
 | `--chronon-ns`, `-c` | `60000000000` | Chronon period in nanoseconds (60s) |
-| `--persist-path` | — | Persist calendar to directory |
-| `--start-dormant` | — | Start in verify-only mode (requires `--persist-path`) |
+| `--persist-path` | — | Persist calendar to directory (`<dir>/<TBID_HEX>.json`); with `--start-dormant`, the saved calendar file |
+| `--start-dormant` | — | Start in verify-only mode, loading the calendar file given by `--persist-path` (a directory is rejected) |
 | `--peer` | — | Peer address for mutual attestation (repeatable) |
 | `--mutually-attest-every-chronons` | `1` | Mutual attestation frequency in chronons |
 | `--request-timeout-secs` | `5` | RPC request timeout in seconds |

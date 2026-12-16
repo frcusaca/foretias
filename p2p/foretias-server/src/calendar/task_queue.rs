@@ -429,7 +429,7 @@ async fn run_chronon_attestation(
         Err(e) => {
             warn!(
                 worker_id,
-                target_tbid, error = %e, "do_chronon_attestation: get_chronon failed"
+                target_tbid, error = %e, "do_chronon_attestation: get_latest_chronon failed"
             );
             return AttestationOutcome::Failed;
         }
