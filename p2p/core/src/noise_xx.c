@@ -164,6 +164,19 @@ static int _nh_decrypt_recv_key(const ForetiasNoiseState *st, uint8_t rk[32]) {
 }
 
 
+/* ── X25519 static key derivation from the Ed25519 seed ──
+ * x25519_seed = HKDF-SHA256(salt = "Noise_XX_static_key_ed25519", IKM = seed,
+ *                           info = "", L = 32)            (RFC 5869)
+ * i.e. PRK = HMAC-SHA256(key = salt, seed); OKM = HMAC-SHA256(PRK, 0x01).
+ * libsodium's crypto_auth_hmacsha256 always reads a 32-byte key. HMAC
+ * zero-pads keys shorter than its block, so the salt zero-padded to 32 bytes
+ * is exactly the 27-byte RFC 5869 salt. (The literal used to be passed
+ * directly: 28 bytes, so libsodium read 4 bytes past it.) */
+static const uint8_t NOISE_STATIC_KEY_SALT[crypto_auth_hmacsha256_KEYBYTES] =
+    "Noise_XX_static_key_ed25519";
+_Static_assert(sizeof("Noise_XX_static_key_ed25519") <= crypto_auth_hmacsha256_KEYBYTES,
+               "salt must fit the zero-padded 32-byte HMAC key");
+
 /* ── Pinned remote static ──
  * A caller-supplied their_static_pub is stored in state->remote_static at
  * init (non-zero); without a pin the field stays all-zero until the peer's
@@ -186,10 +199,9 @@ ForetiasResult foretias_noise_init_ed25519(
 
     memset(state, 0, sizeof(*state));
 
-    const char *salt = "Noise_XX_static_key_ed25519";
     uint8_t prk[32];
     (void)crypto_auth_hmacsha256(prk, my_static_priv->bytes, 32,
-                                  (const uint8_t *)salt);
+                                  NOISE_STATIC_KEY_SALT);
 
     uint8_t seed[32];
     { uint8_t i = 0x01;
@@ -267,9 +279,8 @@ ForetiasResult foretias_noise_init_with_handle(
     ForetiasResult rc = foretias_privkey_ed25519_get_seed(priv_handle, ed_seed);
     if (rc != FORETIAS_OK) return rc;
 
-    const char *salt = "Noise_XX_static_key_ed25519";
     uint8_t prk[32];
-    (void)crypto_auth_hmacsha256(prk, ed_seed, 32, (const uint8_t *)salt);
+    (void)crypto_auth_hmacsha256(prk, ed_seed, 32, NOISE_STATIC_KEY_SALT);
 
     uint8_t x25519_seed[32];
     { uint8_t i = 0x01;
