@@ -114,6 +114,22 @@ produced a stamp" returns the next tick. Determine the intended Chronomatter sem
 stamps after producing its forward_foretis) and make the attestation fetch path use the correct record, without
 changing signing semantics unless the spec requires it.
 
+## 3. Acceptance (the definition of done)
+A multi-process integration test (`foretias-server/tests/swarm_cli.rs`, using
+`env!("CARGO_BIN_EXE_foretias")`, `#[ignore = "swarm: multi-process, ~60s"]` like Toppoli) that:
+1. starts 3 `serve` processes with pinned P2P ports and `--known-servers` pointing at peer 0;
+2. waits (bounded) until each reports ≥1 discovered peer via `foretias status`;
+3. stamps on A and verifies on B and C with `verify` and `verify-with-proof` → valid/verified true;
+4. after N chronons, each calendar shows ≥1 external attestation (`inspect-attestations`);
+5. kills one peer; survivors still verify existing stamps; SIGTERM'd peer's calendar is persisted.
+This test MUST be written first and observed failing.
+Plus: `start_local_peers.py --peers 10` scripted run shows non-zero peer counts and cross-verify success.
+
+## 4. Out of scope
+StartStream / MirrorDispatcher extensions (Group 4 deferred; gated by AGENTS.md on a Group 4 spec
+revision), DHT shared-key
+last-writer-wins redesign (record as a finding if observed), bindings.
+
 ## 5. Flagged decisions (awaiting human confirmation)
 
 - **D1 — Slice anchoring (BLOCKING acceptance §3 steps 3–4).** `gate_chronon_records` verifies the first record of
@@ -136,19 +152,3 @@ changing signing semantics unless the spec requires it.
   failures; new `ForetiasError::ProofUnavailable`.
 - **D6 — Single FIFO task queue (Stream C):** attestation and mirror tasks share one queue (no priority ordering);
   attestation is skipped (not queued) when its concurrency cap is hit.
-
-## 3. Acceptance (the definition of done)
-A multi-process integration test (`foretias-server/tests/swarm_cli.rs`, using
-`env!("CARGO_BIN_EXE_foretias")`, `#[ignore = "swarm: multi-process, ~60s"]` like Toppoli) that:
-1. starts 3 `serve` processes with pinned P2P ports and `--known-servers` pointing at peer 0;
-2. waits (bounded) until each reports ≥1 discovered peer via `foretias status`;
-3. stamps on A and verifies on B and C with `verify` and `verify-with-proof` → valid/verified true;
-4. after N chronons, each calendar shows ≥1 external attestation (`inspect-attestations`);
-5. kills one peer; survivors still verify existing stamps; SIGTERM'd peer's calendar is persisted.
-This test MUST be written first and observed failing.
-Plus: `start_local_peers.py --peers 10` scripted run shows non-zero peer counts and cross-verify success.
-
-## 4. Out of scope
-StartStream / MirrorDispatcher extensions (Group 4 deferred; gated by AGENTS.md on a Group 4 spec
-revision), DHT shared-key
-last-writer-wins redesign (record as a finding if observed), bindings.
