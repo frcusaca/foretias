@@ -36,10 +36,14 @@ enum Commands {
         /// Chronon period in nanoseconds
         #[arg(short, long, default_value_t = 60_000_000_000)]
         chronon_ns: u64,
-        /// Persist calendar to this directory
+        /// Persist calendar to this directory (saved as <dir>/<TBID_HEX>.json). With
+        /// --start-dormant it is instead the saved calendar FILE to load.
         #[arg(long)]
         persist_path: Option<String>,
-        /// Start in dormant (verify-only) mode, loads calendar from --persist-path
+        /// Start in dormant (verify-only) mode, loading the calendar FILE given by
+        /// --persist-path (a directory is rejected). The node serves that calendar's
+        /// TBID, never writes it back, and only discovers (no DHT self-registration,
+        /// as it holds no TBID signing key).
         #[arg(long = "start-dormant", requires = "persist_path")]
         start_dormant: bool,
         /// Peer address for auto attestation (can specify multiple times)
@@ -513,8 +517,13 @@ async fn setup_p2p(
 
     // R2: self-register and discover whenever the swarm runs, so the first
     // node (no known servers) still learns of late joiners. The loop runs in
-    // the background; RPC startup is not delayed.
-    let signer: Arc<dyn RegistrationSigner> = server.chronomatter().clone();
+    // the background; RPC startup is not delayed. Without its TBID signing key
+    // (dormant, verify-only) the node cannot sign a registration, so it only
+    // discovers.
+    let signer: Option<Arc<dyn RegistrationSigner>> = server
+        .chronomatter()
+        .has_tbid_signing_key()
+        .then(|| server.chronomatter().clone() as Arc<dyn RegistrationSigner>);
     let request = DiscoveryRequest::builder()
         .known_servers(config.known_servers.clone())
         .namespace(config.dht_namespace.clone())
@@ -522,7 +531,7 @@ async fn setup_p2p(
         .chronon_ns(chronon_ns)
         .json_rpc_addr(addr.to_string())
         .max_peers(config.max_discovered_peers)
-        .signer(signer)
+        .maybe_signer(signer)
         .build();
     if let Err(e) = communerd.register_and_discover(request) {
         tracing::warn!(error = %e, "DHT self-registration/discovery not started");

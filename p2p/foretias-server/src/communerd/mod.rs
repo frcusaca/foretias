@@ -1204,6 +1204,12 @@ impl Communerd {
         if self.registration_task.get().is_some() {
             return Ok(());
         }
+        if !req.can_register() {
+            tracing::info!(
+                component = "communerd",
+                "communerd: no TBID signing key (verify-only); DHT discovery only, self-registration disabled"
+            );
+        }
         let communerd = self.clone();
         let task = tokio::spawn(async move {
             communerd
@@ -1249,7 +1255,13 @@ impl Communerd {
     ) {
         let mut schedule = RegistrationSchedule::default();
         loop {
-            let confirmed = self.registration_state.is_confirmed();
+            let confirmed = registration::round_settled(
+                req.can_register(),
+                self.registration_state.is_confirmed(),
+                self.connection_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0,
+            );
             if let Err(e) = self
                 .registration_round(&cmd_tx, peer_id, &servers, &req, &mut schedule, confirmed)
                 .await
@@ -1319,7 +1331,7 @@ impl Communerd {
             );
             return Ok(());
         }
-        if schedule.should_put(confirmed) {
+        if req.can_register() && schedule.should_put(confirmed) {
             let record = req.signed_record(
                 peer_id,
                 &my_multiaddr,
