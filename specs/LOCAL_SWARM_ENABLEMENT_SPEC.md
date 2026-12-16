@@ -114,6 +114,29 @@ produced a stamp" returns the next tick. Determine the intended Chronomatter sem
 stamps after producing its forward_foretis) and make the attestation fetch path use the correct record, without
 changing signing semantics unless the spec requires it.
 
+## 5. Flagged decisions (awaiting human confirmation)
+
+- **D1 — Slice anchoring (BLOCKING acceptance §3 steps 3–4).** `gate_chronon_records` verifies the first record of
+  every fetched slice as genesis (`verify(crypto, None)`); a mid-chain first record fails (`ChainBreak`). The spec'd
+  model (`COMBINED_GROUP7_COMMUNERDETTE_SPEC.md` §19.6/§19.9/§19.10: Communerd envelope fast gate + Calendar-signed
+  slice checked against the family's `calendar_tbids`) is unbuilt (no response envelope signature, no
+  `ResolvedFamily` routing). Options: (a) interim fetch-from-genesis with a per-TBID cached authenticated head (no new
+  protocol; trust rooted in the TBID genesis signature, R8); (b) build §19.6/§19.9 now; (c) ship with cross-peer
+  verify/attestation returning explicit errors. Relaxing the idx==0 rule or `from_trusted` on remote data is NOT an
+  option. Client-side `verify-with-proof` has the same anchoring question (it checks `records[0].tbid`, a
+  server-supplied field — not authentication).
+- **D2 — Attestation peer selection (Stream C):** round-robin over sorted verified-DHT-registered TBIDs, excluding self.
+- **D3 — Attestation evidence placement (Stream C):** initiator stores the remote's verified stamp on its own latest
+  tick ≤ its own stamp; remote tick fetched as `remote_chronon - 1` (heuristic, to be replaced by R9).
+- **D4 — Calendar signature not transmitted (Stream C):** Calendar signs its attestation stamp but §5.5 defines no
+  wire field; existing behavior kept.
+- **D5 — Wire/behavior changes (Stream B):** new request params `tbid`, `latest` on `get_calendar_slice`; new result
+  fields `owner_tbid`, `p2p_enabled`; client always sends `cross_node: true`; `verify()` now returns an error (not
+  `Ok(false)`) when the server omits `valid` or the owner is unreachable; `valid: false` only for signature/content
+  failures; new `ForetiasError::ProofUnavailable`.
+- **D6 — Single FIFO task queue (Stream C):** attestation and mirror tasks share one queue (no priority ordering);
+  attestation is skipped (not queued) when its concurrency cap is hit.
+
 ## 3. Acceptance (the definition of done)
 A multi-process integration test (`foretias-server/tests/swarm_cli.rs`, using
 `env!("CARGO_BIN_EXE_foretias")`, `#[ignore = "swarm: multi-process, ~60s"]` like Toppoli) that:

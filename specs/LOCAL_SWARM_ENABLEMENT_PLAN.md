@@ -30,12 +30,21 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
 - [ ] Verify work committed to `swarm-a-discovery`; merge into `swarm-enablement`
 
 ## Stream B — Verify path (owner files: `server/handlers.rs` verify/route_stamp/status, `foretias-client/src/foretias.rs`, new `status` subcommand fn in `main.rs`)
-- [ ] Create worktree `git worktree add -b swarm-b-verify /yolo/foretias/.claude/worktrees/swarm-b-verify_7316 swarm-enablement`
-- [ ] Regression test reproducing nested `block_on` panic (cross_node verify / route_stamp / status); then remove nested `block_on`
-- [ ] R5: client sends `cross_node`; CLI reports server's method/note
-- [ ] R5: `verify-with-proof` fetches by TBID, checks TBID match, errors on mismatch (test: tampered/foreign TBID)
-- [ ] R6: `foretias status --server` subcommand
-- [ ] Verify work committed to `swarm-b-verify`; merge into `swarm-enablement`
+- [x] Create worktree `git worktree add -b swarm-b-verify /yolo/foretias/.claude/worktrees/swarm-b-verify_7316 swarm-enablement`
+      (2026-12-15 16:18)
+- [x] Regression test reproducing nested `block_on` panic (cross_node verify / route_stamp / status); then remove nested `block_on`
+      (2026-12-15 16:18)
+- [x] R5: client sends `cross_node`; CLI reports server's method/note
+      (2026-12-15 16:18)
+- [x] R5: `verify-with-proof` fetches by TBID, checks TBID match, errors on mismatch (test: tampered/foreign TBID)
+      (2026-12-15 16:18)
+- [x] R6: `foretias status --server` subcommand
+      (2026-12-15 16:18)
+- [x] Verify work committed to `swarm-b-verify`; merge into `swarm-enablement`
+      (2026-12-15 16:18)
+  - [x] Detected: cross-node verify / TBID-routed verify-with-proof blocked by the Take 3 slice gate (genesis → NotYetImplemented [R8]; mid-chain first record → ChainBreak) and by discovery [A]; end-to-end `valid: true` awaits the slice-anchoring decision (spec §5 D1)
+      (2026-12-15 16:18)
+  - [ ] `toppoli_l3_stamp` passes when the stamp fails — make it assert the stamp result
 
 ## Stream C — Attestation wiring (owner files: `calendar/task_queue.rs`, `calendar/mod.rs`, `server/mod.rs`)
 - [x] Create worktree `git worktree add -b swarm-c-attest /yolo/foretias/.claude/worktrees/swarm-c-attest_7316 swarm-enablement`
