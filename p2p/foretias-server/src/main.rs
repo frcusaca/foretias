@@ -13,7 +13,6 @@ use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, Env
 use foretias_client::Foretias;
 use foretias_core::config::{TimeFamilyCliConfig, TimeFamilyConfig};
 use foretias_core::crypto_server;
-use foretias_core::foretias::tick::{CalendarLookup, ChrononRecord};
 use foretias_server::communerd::p2p::swarm::CommunerdRpcHandler;
 use foretias_server::communerd::{DiscoveryRequest, RegistrationSigner};
 
@@ -37,10 +36,14 @@ enum Commands {
         /// Chronon period in nanoseconds
         #[arg(short, long, default_value_t = 60_000_000_000)]
         chronon_ns: u64,
-        /// Persist calendar to this directory
+        /// Persist calendar to this directory (saved as <dir>/<TBID_HEX>.json). With
+        /// --start-dormant it is instead the saved calendar FILE to load.
         #[arg(long)]
         persist_path: Option<String>,
-        /// Start in dormant (verify-only) mode, loads calendar from --persist-path
+        /// Start in dormant (verify-only) mode, loading the calendar FILE given by
+        /// --persist-path (a directory is rejected). The node serves that calendar's
+        /// TBID, never writes it back, and only discovers (no DHT self-registration,
+        /// as it holds no TBID signing key).
         #[arg(long = "start-dormant", requires = "persist_path")]
         start_dormant: bool,
         /// Peer address for auto attestation (can specify multiple times)
@@ -140,9 +143,11 @@ enum Commands {
     /// Query a running server's status over the Noise transport and print it as JSON.
     ///
     /// Output (stdout, one JSON object): {"tbid": hex, "tbn": str, "tick_count": u64,
-    /// "peer_count": usize, "p2p_enabled": bool, "dormant": bool}. `peer_count` is
-    /// the size of the server's Communerd peer pool: configured --peer entries plus
-    /// DHT-discovered peers, not live connections (0 when P2P is not enabled).
+    /// "peer_count": usize, "discovered_tbids": [hex], "p2p_enabled": bool,
+    /// "dormant": bool}. `peer_count` is the size of the server's Communerd peer pool:
+    /// configured --peer entries plus DHT-discovered peers, not live connections (0
+    /// when P2P is not enabled). `discovered_tbids` is the sorted list of other TBIDs
+    /// whose DHT registration record passed validation (empty without P2P).
     /// Exits non-zero when the server cannot be reached.
     Status {
         /// Server address (the Noise JSON-RPC --addr of `serve`, not the libp2p port)
@@ -512,8 +517,13 @@ async fn setup_p2p(
 
     // R2: self-register and discover whenever the swarm runs, so the first
     // node (no known servers) still learns of late joiners. The loop runs in
-    // the background; RPC startup is not delayed.
-    let signer: Arc<dyn RegistrationSigner> = server.chronomatter().clone();
+    // the background; RPC startup is not delayed. Without its TBID signing key
+    // (dormant, verify-only) the node cannot sign a registration, so it only
+    // discovers.
+    let signer: Option<Arc<dyn RegistrationSigner>> = server
+        .chronomatter()
+        .has_tbid_signing_key()
+        .then(|| server.chronomatter().clone() as Arc<dyn RegistrationSigner>);
     let request = DiscoveryRequest::builder()
         .known_servers(config.known_servers.clone())
         .namespace(config.dht_namespace.clone())
@@ -521,7 +531,7 @@ async fn setup_p2p(
         .chronon_ns(chronon_ns)
         .json_rpc_addr(addr.to_string())
         .max_peers(config.max_discovered_peers)
-        .signer(signer)
+        .maybe_signer(signer)
         .build();
     if let Err(e) = communerd.register_and_discover(request) {
         tracing::warn!(error = %e, "DHT self-registration/discovery not started");
@@ -799,8 +809,9 @@ async fn cmd_verify_with_proof(
 }
 
 /// Inspect external attestations in a persisted calendar file.
-/// Loads the calendar, re-verifies each attestation's signature and hash,
-/// prints results, exits 0 if all valid, 1 if any invalid.
+///
+/// Prints one line per attestation plus a summary; exits 1 if any is invalid.
+/// See [`inspect_calendar`] for what is (and is not) re-checked offline.
 fn cmd_inspect_attestations(calendar_path: String) -> Result<(), Box<dyn std::error::Error>> {
     let contents = std::fs::read_to_string(&calendar_path)
         .map_err(|e| format!("Failed to read {calendar_path}: {e}"))?;
@@ -809,114 +820,150 @@ fn cmd_inspect_attestations(calendar_path: String) -> Result<(), Box<dyn std::er
         .map_err(|e| format!("Failed to parse calendar JSON: {e}"))?;
 
     let crypto = crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519)?;
-    let cal_lookup = CalendarInspect {
-        calendar: &calendar,
-    };
-    let mut total_attestations = 0u64;
-    let mut valid_count = 0u64;
-    let mut invalid_count = 0u64;
+    let report = inspect_calendar(&calendar, &*crypto);
+    print!("{report}");
 
-    for tick in calendar.ticks() {
-        for att in tick.external_attestations() {
-            total_attestations += 1;
-
-            let content = match serde_json::to_vec(&tick) {
-                Ok(c) => c,
-                Err(e) => {
-                    println!(
-                        "tick={} attester={} sig=INVALID (serialize error: {})",
-                        tick.chronon_number(),
-                        att.attester_tbid(),
-                        e
-                    );
-                    invalid_count += 1;
-                    continue;
-                }
-            };
-
-            let valid = match foretias_core::foretias::tick::verify(
-                &*crypto,
-                att.foretis(),
-                att.signature(),
-                att.signature_algorithm(),
-                &content,
-                &cal_lookup,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    println!(
-                        "tick={} attester={} sig=INVALID (verify error: {})",
-                        tick.chronon_number(),
-                        att.attester_tbid(),
-                        e
-                    );
-                    invalid_count += 1;
-                    continue;
-                }
-            };
-
-            if valid {
-                println!(
-                    "tick={} attester={} attester_tick={} sig=VALID",
-                    tick.chronon_number(),
-                    att.attester_tbid(),
-                    att.foretis().chronon_number()
-                );
-                valid_count += 1;
-            } else {
-                println!(
-                    "tick={} attester={} attester_tick={} sig=INVALID",
-                    tick.chronon_number(),
-                    att.attester_tbid(),
-                    att.foretis().chronon_number()
-                );
-                invalid_count += 1;
-            }
-        }
-    }
-
-    println!("\n--- Summary ---");
-    println!("Total attestations: {total_attestations}");
-    println!("Valid:              {valid_count}");
-    println!("Invalid:            {invalid_count}");
-
-    if invalid_count > 0 {
+    if report.invalid_count() > 0 {
         std::process::exit(1);
     }
-
     Ok(())
 }
 
-struct CalendarInspect<'a> {
-    calendar: &'a foretias_core::foretias::calendar::Calendar,
+/// Offline verdict for one stored external attestation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AttestationVerdict {
+    /// The attester's stamp signature verifies against its stored tick key.
+    Valid,
+    /// A check failed; the reason is for humans only.
+    Invalid(String),
 }
 
-impl CalendarLookup for CalendarInspect<'_> {
-    fn get(
-        &self,
-        start: u64,
-        count: usize,
-    ) -> Result<Vec<ChrononRecord>, foretias_core::error::NodeError> {
-        Ok(self
-            .calendar
-            .ticks()
+/// One inspected attestation, as printed by `inspect-attestations`.
+#[derive(Debug, Clone)]
+struct InspectedAttestation {
+    local_chronon: u64,
+    attester_tbid: String,
+    attester_tick: u64,
+    stamp_chronon: u64,
+    verdict: AttestationVerdict,
+}
+
+/// Result of inspecting every external attestation in a calendar.
+#[derive(Debug, Default)]
+struct InspectReport {
+    attestations: Vec<InspectedAttestation>,
+}
+
+impl InspectReport {
+    fn total(&self) -> usize {
+        self.attestations.len()
+    }
+
+    fn valid_count(&self) -> usize {
+        self.attestations
             .iter()
-            .skip(start as usize)
-            .take(count)
-            .cloned()
-            .collect())
+            .filter(|a| a.verdict == AttestationVerdict::Valid)
+            .count()
     }
 
-    fn latest(&self) -> Option<u64> {
-        self.calendar.latest_tick().map(|t| *t.chronon_number())
+    fn invalid_count(&self) -> usize {
+        self.total() - self.valid_count()
     }
+}
 
-    fn tbid(&self) -> foretias_core::foretias::types::Tbid {
-        *self.calendar.tbid()
+impl std::fmt::Display for InspectReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for a in &self.attestations {
+            let sig = match &a.verdict {
+                AttestationVerdict::Valid => "sig=VALID".to_string(),
+                AttestationVerdict::Invalid(reason) => format!("sig=INVALID ({reason})"),
+            };
+            writeln!(
+                f,
+                "tick={} attester={} attester_tick={} stamp_chronon={} {sig} \
+                 content=not-re-checkable-offline",
+                a.local_chronon, a.attester_tbid, a.attester_tick, a.stamp_chronon
+            )?;
+        }
+        writeln!(f, "\n--- Summary ---")?;
+        writeln!(f, "Total attestations: {}", self.total())?;
+        writeln!(f, "Valid:              {}", self.valid_count())?;
+        writeln!(f, "Invalid:            {}", self.invalid_count())?;
+        writeln!(
+            f,
+            "Note: each signature is checked against the attester tick stored with it; \
+             the attester's chain and the stamped content are not re-checkable offline."
+        )
     }
+}
 
-    fn tbn(&self) -> &str {
-        self.calendar.tbn()
+/// Re-check every external attestation in `calendar` without network access.
+///
+/// For each attestation: the attester TBID must equal the stamp's and the stored
+/// attester tick's TBID and differ from this calendar's own, the tick must not be
+/// later than the stamp, and the stamp signature must verify against the stored
+/// attester tick's `public_key`. The stamped content (this calendar's own stamp)
+/// is not stored, so the content hash cannot be re-checked offline.
+fn inspect_calendar(
+    calendar: &foretias_core::foretias::calendar::Calendar,
+    crypto: &dyn crypto_server::CryptoServer,
+) -> InspectReport {
+    let attestations = calendar
+        .ticks()
+        .iter()
+        .flat_map(|tick| {
+            tick.external_attestations()
+                .iter()
+                .map(move |att| (*tick.chronon_number(), att))
+        })
+        .map(|(local_chronon, att)| InspectedAttestation {
+            local_chronon,
+            attester_tbid: att.attester_tbid().to_string(),
+            attester_tick: *att.attester_tick_record().chronon_number(),
+            stamp_chronon: *att.foretis().chronon_number(),
+            verdict: check_attestation(calendar.tbid(), att, crypto),
+        })
+        .collect();
+    InspectReport { attestations }
+}
+
+/// Offline checks for one attestation; see [`inspect_calendar`].
+fn check_attestation(
+    own_tbid: &foretias_core::foretias::types::Tbid,
+    att: &foretias_core::foretias::external_attestation::ExternalAttestationRecord,
+    crypto: &dyn crypto_server::CryptoServer,
+) -> AttestationVerdict {
+    use AttestationVerdict::Invalid;
+    let foretis = att.foretis();
+    let tick = att.attester_tick_record();
+    let Ok(attester) = foretias_core::foretias::types::Tbid::from_hex(att.attester_tbid()) else {
+        return Invalid("attester TBID is not valid hex".into());
+    };
+    if *foretis.tbid() != attester {
+        return Invalid("stamp TBID differs from attester TBID".into());
+    }
+    if *tick.tbid() != attester {
+        return Invalid("attester tick TBID differs from attester TBID".into());
+    }
+    if attester == *own_tbid {
+        return Invalid("attester is this calendar's own TBID".into());
+    }
+    if tick.chronon_number() > foretis.chronon_number() {
+        return Invalid("attester tick is later than the stamp".into());
+    }
+    if tick.public_key().is_empty() {
+        return Invalid("attester tick has no public key".into());
+    }
+    // VERIFY(remote-chronon, fast-key)
+    match crypto.verify_with(
+        tick.public_key(),
+        att.signature_algorithm(),
+        &foretis.sig_input_bytes(),
+        att.signature(),
+    ) {
+        Ok(true) => AttestationVerdict::Valid,
+        Ok(false) => Invalid("signature does not verify against attester tick key".into()),
+        Err(e) => Invalid(format!("verify error: {e}")),
     }
 }
 
@@ -1137,6 +1184,195 @@ mod tests {
             .addr("127.0.0.1:4001".into())
             .chronon_ns(1_000_000_000)
             .build()
+    }
+
+    // ── inspect-attestations ────────────────────────────────────────────────
+
+    use foretias_core::foretias::calendar::Calendar as CoreCalendar;
+    use foretias_core::foretias::external_attestation::ExternalAttestationRecord;
+    use foretias_core::foretias::tick::{ChrononRecord, StampedForetis};
+
+    fn crypto() -> Box<dyn crypto_server::CryptoServer> {
+        crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519).expect("crypto")
+    }
+
+    /// A real server's calendar snapshot after `stamps` stamps.
+    fn stamped_server(stamps: usize) -> (TimeFamilyServer, Vec<StampedForetis>) {
+        let server = TimeFamilyServer::new("127.0.0.1:0", 1_000_000_000).expect("server");
+        let stamped = (0..stamps)
+            .map(|i| {
+                server
+                    .chronomatter()
+                    .stamp(format!("m{i}").into_bytes(), format!("e{i}"))
+                    .expect("stamp")
+            })
+            .collect();
+        (server, stamped)
+    }
+
+    fn snapshot(server: &TimeFamilyServer) -> CoreCalendar {
+        server.calendar().inner().read().clone()
+    }
+
+    fn attestation(stamp: &StampedForetis, tick: ChrononRecord) -> ExternalAttestationRecord {
+        ExternalAttestationRecord::builder()
+            .attester_tbid(stamp.foretis().tbid().to_hex())
+            .foretis(stamp.foretis().clone())
+            .signature(stamp.signature_bytes().to_vec().into())
+            .signature_algorithm(stamp.signature_algorithm().to_string())
+            .attester_tick_record(tick)
+            .received_at_ns(1)
+            .build()
+            .expect("attestation")
+    }
+
+    /// Local calendar with one attestation from a real remote stamp, whose
+    /// attester tick is the remote's record for the stamp's own chronon.
+    fn calendar_with_attestation() -> (CoreCalendar, StampedForetis, ChrononRecord) {
+        let (local, _) = stamped_server(2);
+        let (remote, stamps) = stamped_server(1);
+        let stamp = stamps.into_iter().next().expect("one stamp");
+        let tick = snapshot(&remote)
+            .tick_at(*stamp.foretis().chronon_number())
+            .cloned()
+            .expect("remote tick for the stamp's chronon");
+        let mut cal = snapshot(&local);
+        let local_chronon = *cal.ticks()[0].chronon_number();
+        cal.add_external_attestation(local_chronon, attestation(&stamp, tick.clone()))
+            .expect("attach");
+        (cal, stamp, tick)
+    }
+
+    #[test]
+    fn inspect_accepts_genuine_remote_attestation() {
+        let (cal, _, _) = calendar_with_attestation();
+        let report = inspect_calendar(&cal, &*crypto());
+        assert_eq!(report.total(), 1);
+        assert_eq!(
+            report.attestations[0].verdict,
+            AttestationVerdict::Valid,
+            "a remote stamp must verify against the remote tick key, not the local one"
+        );
+        assert_eq!(report.invalid_count(), 0);
+        let text = report.to_string();
+        assert!(
+            text.contains("sig=VALID content=not-re-checkable-offline"),
+            "{text}"
+        );
+        assert!(text.contains("Total attestations: 1"), "{text}");
+    }
+
+    #[test]
+    fn inspect_rejects_tampered_stamp() {
+        let (local, _) = stamped_server(1);
+        let (remote, stamps) = stamped_server(1);
+        let stamp = &stamps[0];
+        let tick = snapshot(&remote)
+            .tick_at(*stamp.foretis().chronon_number())
+            .cloned()
+            .expect("remote tick");
+        let mut json = serde_json::to_value(attestation(stamp, tick)).expect("to json");
+        json["foretis"]["echo"] = serde_json::Value::from("tampered");
+        let tampered: ExternalAttestationRecord = serde_json::from_value(json).expect("from json");
+        let mut cal = snapshot(&local);
+        cal.add_external_attestation(1, tampered).expect("attach");
+
+        let report = inspect_calendar(&cal, &*crypto());
+        assert_eq!(report.invalid_count(), 1);
+        assert!(matches!(
+            report.attestations[0].verdict,
+            AttestationVerdict::Invalid(_)
+        ));
+    }
+
+    #[test]
+    fn inspect_rejects_tick_key_from_other_tbid() {
+        let (cal, stamp, _) = calendar_with_attestation();
+        // A tick from a third TBID: TBID mismatch even before the key check.
+        let (other, _) = stamped_server(1);
+        let foreign_tick = snapshot(&other).ticks()[0].clone();
+        let mut cal2 = cal.clone();
+        cal2.add_external_attestation(1, attestation(&stamp, foreign_tick))
+            .expect("attach");
+        let report = inspect_calendar(&cal2, &*crypto());
+        assert_eq!(report.total(), 2);
+        assert_eq!(report.valid_count(), 1);
+        assert_eq!(
+            report.attestations[1].verdict,
+            AttestationVerdict::Invalid("attester tick TBID differs from attester TBID".into())
+        );
+    }
+
+    /// Evidence for R9/D3: a stamp at chronon N is signed by the key of the
+    /// remote's tick record N, so an attestation stored with tick N-1 (the D3
+    /// heuristic) cannot verify offline.
+    #[test]
+    fn inspect_rejects_previous_tick_key() {
+        let (local, _) = stamped_server(1);
+        let (remote, stamps) = stamped_server(2);
+        let stamp = &stamps[1];
+        let n = *stamp.foretis().chronon_number();
+        let previous = snapshot(&remote)
+            .ticks()
+            .iter()
+            .rev()
+            .find(|t| *t.chronon_number() < n)
+            .cloned()
+            .expect("an earlier remote tick");
+        let mut cal = snapshot(&local);
+        cal.add_external_attestation(1, attestation(stamp, previous))
+            .expect("attach");
+        let report = inspect_calendar(&cal, &*crypto());
+        assert_eq!(
+            report.attestations[0].verdict,
+            AttestationVerdict::Invalid(
+                "signature does not verify against attester tick key".into()
+            )
+        );
+    }
+
+    #[test]
+    fn inspect_rejects_self_attestation() {
+        let (local, stamps) = stamped_server(2);
+        let mut cal = snapshot(&local);
+        let tick = cal
+            .tick_at(*stamps[1].foretis().chronon_number())
+            .cloned()
+            .expect("own tick");
+        cal.add_external_attestation(1, attestation(&stamps[1], tick))
+            .expect("attach");
+        let report = inspect_calendar(&cal, &*crypto());
+        assert_eq!(
+            report.attestations[0].verdict,
+            AttestationVerdict::Invalid("attester is this calendar's own TBID".into())
+        );
+    }
+
+    #[test]
+    fn inspect_unknown_algorithm_is_invalid_not_panic() {
+        let (cal, _, _) = calendar_with_attestation();
+        let mut json = serde_json::to_value(&cal).expect("to json");
+        let ticks = json["ticks"].as_array_mut().expect("ticks");
+        let att = ticks
+            .iter_mut()
+            .find_map(|t| {
+                t["external_attestations"]
+                    .as_array_mut()
+                    .and_then(|a| a.first_mut())
+            })
+            .expect("attestation");
+        att["signature_algorithm"] = serde_json::Value::from("NoSuchAlg");
+        let cal: CoreCalendar = serde_json::from_value(json).expect("from json");
+        let report = inspect_calendar(&cal, &*crypto());
+        assert_eq!(report.invalid_count(), 1);
+    }
+
+    #[test]
+    fn inspect_empty_calendar_reports_zero() {
+        let (local, _) = stamped_server(1);
+        let report = inspect_calendar(&snapshot(&local), &*crypto());
+        assert_eq!(report.total(), 0);
+        assert!(report.to_string().contains("Total attestations: 0"));
     }
 
     #[test]

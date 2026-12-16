@@ -80,11 +80,18 @@ pub struct DiscoveryRequest {
     json_rpc_addr: String,
     /// Cap on the peer pool size reachable through discovery.
     max_peers: usize,
-    /// Signs the record as the TBID owner.
-    signer: Arc<dyn RegistrationSigner>,
+    /// Signs the record as the TBID owner. `None` makes the node discover-only:
+    /// a node without its TBID signing key (dormant, verify-only) cannot produce
+    /// a valid registration, so it never publishes one.
+    signer: Option<Arc<dyn RegistrationSigner>>,
 }
 
 impl DiscoveryRequest {
+    /// Whether this node can sign (and so publish) its registration record.
+    pub(super) fn can_register(&self) -> bool {
+        self.signer.is_some()
+    }
+
     pub(super) fn known_servers(&self) -> &[String] {
         &self.known_servers
     }
@@ -113,7 +120,10 @@ impl DiscoveryRequest {
             registered_at_ns,
             vec![PeerCapability::AttestWilling],
         );
-        let sig = self.signer.sign_registration(&record.canonical_payload())?;
+        let signer = self.signer.as_ref().ok_or_else(|| {
+            NodeError::Internal("no TBID signing key: discover-only node cannot register".into())
+        })?;
+        let sig = signer.sign_registration(&record.canonical_payload())?;
         record.set_signature(sig);
         Ok(record)
     }
@@ -182,6 +192,21 @@ impl RegistrationSchedule {
         };
         self.since_put = self.since_put.saturating_add(delay);
         delay
+    }
+}
+
+/// Whether a registration round runs at the settled cadence (no dials,
+/// periodic discovery GETs).
+///
+/// A registering node settles once its PUT is confirmed. A discover-only node
+/// never PUTs, so it settles once it has a libp2p connection; until then it
+/// keeps dialing known servers with backoff.
+#[must_use]
+pub fn round_settled(can_register: bool, registration_confirmed: bool, connected: bool) -> bool {
+    if can_register {
+        registration_confirmed
+    } else {
+        connected
     }
 }
 
@@ -279,6 +304,59 @@ mod tests {
         let _ = s.next_delay(false);
         let _ = s.next_delay(true);
         assert_eq!(s.next_delay(false), BACKOFF_INITIAL);
+    }
+
+    #[test]
+    fn registering_node_settles_only_on_confirmed_put() {
+        assert!(!round_settled(true, false, true));
+        assert!(round_settled(true, true, false));
+    }
+
+    #[test]
+    fn discover_only_node_settles_once_connected() {
+        assert!(!round_settled(false, false, false));
+        assert!(round_settled(false, false, true));
+        // A discover-only node never confirms a PUT; confirmation is ignored.
+        assert!(!round_settled(false, true, false));
+    }
+
+    #[test]
+    fn discover_only_settled_cadence_is_periodic_discovery() {
+        let mut s = RegistrationSchedule::default();
+        let settled = round_settled(false, false, true);
+        assert_eq!(s.next_delay(settled), DISCOVERY_INTERVAL);
+        assert_eq!(s.next_delay(settled), DISCOVERY_INTERVAL);
+    }
+
+    struct NoSigner;
+    impl RegistrationSigner for NoSigner {
+        fn sign_registration(&self, _canonical: &[u8]) -> Result<Vec<u8>, NodeError> {
+            Ok(vec![0u8; ED25519_SIG_LEN])
+        }
+    }
+
+    fn request(signer: Option<Arc<dyn RegistrationSigner>>) -> DiscoveryRequest {
+        DiscoveryRequest::builder()
+            .known_servers(Vec::new())
+            .namespace("test".into())
+            .tbid(Tbid::from_raw([1u8; 96]))
+            .chronon_ns(1)
+            .json_rpc_addr("127.0.0.1:6600".into())
+            .max_peers(1)
+            .maybe_signer(signer)
+            .build()
+    }
+
+    #[test]
+    fn discover_only_request_cannot_sign_a_record() {
+        let peer = libp2p::PeerId::random();
+        let addr: libp2p::Multiaddr = "/ip4/127.0.0.1/tcp/16600".parse().expect("multiaddr");
+        let without = request(None);
+        assert!(!without.can_register());
+        assert!(without.signed_record(peer, &addr, 1).is_err());
+        let with = request(Some(Arc::new(NoSigner)));
+        assert!(with.can_register());
+        assert!(with.signed_record(peer, &addr, 1).is_ok());
     }
 
     #[test]

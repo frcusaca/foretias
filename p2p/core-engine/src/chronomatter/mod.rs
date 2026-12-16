@@ -103,8 +103,10 @@ impl Chronomatter {
         let calendar_data = Calendar::load(path)?;
         let latest_tick = CalendarLookup::latest(&calendar_data).unwrap_or(0);
 
-        let (tbid, _tbid_secret) = TbidSecret::generate().map_err(NodeError::Crypto)?;
-        let tbn = format!("tf-{}", &tbid.to_hex()[..16]);
+        // Dormant (verify-only) mode serves the loaded calendar, so it speaks
+        // for that calendar's TBID/TBN; it holds no TBID signing key.
+        let tbid = *calendar_data.tbid();
+        let tbn = calendar_data.tbn().to_string();
 
         Ok(Self {
             tbid,
@@ -126,6 +128,14 @@ impl Chronomatter {
 
     pub fn is_dormant(&self) -> bool {
         self.is_dormant.load(SeqCst)
+    }
+
+    /// Whether this Chronomatter holds its TBID signing key.
+    ///
+    /// False for a Chronomatter loaded from a persisted calendar (dormant,
+    /// verify-only): it can verify but never sign as its TBID.
+    pub fn has_tbid_signing_key(&self) -> bool {
+        self.tbid_secret.is_some()
     }
 
     pub fn set_dormant(&self, dormant: bool) {
@@ -780,6 +790,29 @@ mod tests {
         let result = cm.stamp(b"should-fail".to_vec(), "e".to_string());
         assert!(result.is_err());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn from_calendar_adopts_loaded_identity_without_signing_key() {
+        let (cm_init, _, cal_init) = make_chronomatter();
+        cm_init.stamp(b"init".to_vec(), "init".to_string()).unwrap();
+        assert!(cm_init.has_tbid_signing_key());
+        let tmp = std::env::temp_dir().join(format!(
+            "chronomatter_identity_test_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, serde_json::to_string(&*cal_init.read()).unwrap()).unwrap();
+        let crypto =
+            Arc::from(crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519).unwrap());
+        let observer = Arc::new(DummyObserver {
+            last_tick: Arc::new(AtomicU64Std::new(0)),
+            calendar: Arc::new(RwLock::new(Calendar::new(cm_init.tbid(), cm_init.tbn()))),
+        });
+        let cm = Chronomatter::from_calendar(tmp.to_str().unwrap(), crypto, observer).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(cm.tbid(), *cal_init.read().tbid());
+        assert_eq!(cm.tbn(), cal_init.read().tbn());
+        assert!(!cm.has_tbid_signing_key());
     }
 
     #[test]

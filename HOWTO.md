@@ -209,7 +209,10 @@ foretias inspect-attestations --calendar /tmp/foretias-cal/<TBID_HEX>.json
 Total attestations: 0
 Valid:              0
 Invalid:            0
+Note: each signature is checked against the attester tick stored with it; the attester's chain and the stamped content are not re-checkable offline.
 ```
+
+Each attestation line has the form `tick=<local> attester=<TBID_HEX> attester_tick=<n> stamp_chronon=<m> sig=VALID content=not-re-checkable-offline`.
 
 A lone server has no peers, so it has no external attestations yet — that changes in Section 2. The saved calendar can also be served read-only:
 
@@ -306,18 +309,19 @@ A background stats thread prints live summaries to stderr every 10 seconds. Only
 foretias> peers
 ```
 
-This runs `foretias status --server 127.0.0.1:<rpc port>` against every alive peer and prints each peer's tick count and peer-pool size (`peer_count`), then the distribution (numbers illustrative):
+This runs `foretias status --server 127.0.0.1:<rpc port>` against every alive peer and prints each peer's tick count, peer-pool size (`peer_count`) and number of other TBIDs it learned from validated DHT registrations (`Discovered`, the length of `discovered_tbids`; `-` for a binary that does not report it), then the distribution (numbers illustrative):
 
 ```
- Idx     RPC     Ticks   Peer Count
------------------------------------
-   0    5000        52           12
-   1    5001        52            9
+ Idx     RPC     Ticks   Peer Count  Discovered
+-----------------------------------------------
+   0    5000        52           12          11
+   1    5001        52            9           8
    ...
 
   Queried 20 peers, 0 unreachable.
   Tick distribution:  min=51  max=52  mean=51.6
   Peer distribution:  min=2  max=12  mean=6.3  stdev=2.87
+  Discovered TBIDs:   min=2  max=11  mean=6.0
 ```
 
 This tells you how well-connected the P2P mesh is. Higher average = better replication.
@@ -412,7 +416,7 @@ The CLI downloads the relevant calendar records from peer #7, verifies them loca
 foretias status --server 127.0.0.1:5007
 ```
 
-This prints the peer's `status` as JSON: its `tbid`, `tbn`, `tick_count`, `peer_count` (the number of peers in its peer pool), and `dormant`. The REPL `peers` command runs this against every peer.
+This prints the peer's `status` as JSON: its `tbid`, `tbn`, `tick_count`, `peer_count` (the number of peers in its peer pool), `discovered_tbids` (sorted hex TBIDs of other peers learned from validated DHT registration records; read-only, empty without P2P), `p2p_enabled`, and `dormant`. The REPL `peers` command runs this against every peer.
 
 ### Step 5: Stamp from a file
 

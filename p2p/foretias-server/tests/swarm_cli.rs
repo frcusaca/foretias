@@ -21,8 +21,10 @@
 //!
 //! Each test uses its own block of ports inside the Local Swarm Enablement
 //! Stream A allocation (RPC 6100–6199, P2P 16100–16199) so the stages can run
-//! in parallel within this binary. Every child process gets its own `HOME` so
-//! the config file and rolling log are never shared with other runs.
+//! in parallel within this binary. `FORETIAS_SWARM_RPC_BASE` /
+//! `FORETIAS_SWARM_P2P_BASE` move the allocation (e.g. to another agent's port
+//! block on a shared host). Every child process gets its own `HOME` so the
+//! config file and rolling log are never shared with other runs.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -31,8 +33,8 @@ use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BIN: &str = env!("CARGO_BIN_EXE_foretias");
-const RPC_BASE: u16 = 6100;
-const P2P_BASE: u16 = 16100;
+const DEFAULT_RPC_BASE: u16 = 6100;
+const DEFAULT_P2P_BASE: u16 = 16100;
 const PEERS: usize = 3;
 /// Short chronon so attestation stages complete within the test budget.
 const CHRONON_NS: u64 = 2_000_000_000;
@@ -96,17 +98,34 @@ impl Peer {
             .collect()
     }
 
-    /// TBIDs of peers learned from signed DHT registration records.
-    ///
-    /// TODO(stream B/C): switch to `foretias status` once it exposes the
-    /// discovered TBID set (`peer_count` alone also counts `--peer` seeds and
-    /// so cannot prove discovery).
+    /// The peer's `foretias status` JSON, or `None` if it cannot be queried.
+    fn status(&self) -> Option<serde_json::Value> {
+        let o = run_cli(&[
+            "status",
+            "--server",
+            &self.rpc_addr(),
+            "--timeout-secs",
+            "5",
+        ]);
+        if !o.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&o.stdout).ok()
+    }
+
+    /// TBIDs learned from validated DHT registration records, as reported by
+    /// `foretias status` (`discovered_tbids`; excludes the peer's own TBID).
+    /// Empty when the peer cannot be queried.
     fn discovered_tbids(&self) -> BTreeSet<String> {
-        self.log()
-            .lines()
-            .filter(|l| l.contains("communerd: DHT-discovered peer added to pool"))
-            .filter_map(|l| field_value(l, "tbid"))
-            .collect()
+        self.status()
+            .and_then(|s| {
+                s.get("discovered_tbids")?.as_array().map(|a| {
+                    a.iter()
+                        .filter_map(|t| t.as_str().map(str::to_string))
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
     }
 
     fn is_running(&mut self) -> bool {
@@ -170,8 +189,8 @@ impl Swarm {
     /// discovery alone.
     fn start(test_name: &str, block: u16, n: usize) -> Self {
         let root = run_dir(test_name);
-        let rpc0 = RPC_BASE + block * 10;
-        let p2p0 = P2P_BASE + block * 10;
+        let rpc0 = port_base("FORETIAS_SWARM_RPC_BASE", DEFAULT_RPC_BASE) + block * 10;
+        let p2p0 = port_base("FORETIAS_SWARM_P2P_BASE", DEFAULT_P2P_BASE) + block * 10;
         let known = format!("127.0.0.1:{p2p0}");
         let mut swarm = Swarm { peers: Vec::new() };
         for idx in 0..n {
@@ -359,6 +378,16 @@ fn attestation_count(calendar: &Path) -> u64 {
 
 // ── Small utilities ──────────────────────────────────────────────────────────
 
+/// Port allocation base from `var`, or `default` when unset.
+fn port_base(var: &str, default: u16) -> u16 {
+    match std::env::var(var) {
+        Ok(v) => v
+            .parse()
+            .unwrap_or_else(|e| panic!("{var}={v} is not a port: {e}")),
+        Err(_) => default,
+    }
+}
+
 fn run_dir(test_name: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -421,7 +450,14 @@ fn swarm_peers_discover_each_other() {
     let tbids: Vec<String> = swarm
         .peers
         .iter()
-        .map(|p| p.tbid_hex().expect("banner prints TBID"))
+        .map(|p| {
+            let status = p
+                .status()
+                .expect("`foretias status` answers once RPC is up");
+            let tbid = status["tbid"].as_str().expect("status.tbid").to_string();
+            assert_eq!(p.tbid_hex().as_deref(), Some(tbid.as_str()), "banner TBID");
+            tbid
+        })
         .collect();
     let deadline = Instant::now() + DISCOVERY_TIMEOUT;
     let (found, ok) = loop {

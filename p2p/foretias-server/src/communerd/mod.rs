@@ -1204,6 +1204,12 @@ impl Communerd {
         if self.registration_task.get().is_some() {
             return Ok(());
         }
+        if !req.can_register() {
+            tracing::info!(
+                component = "communerd",
+                "communerd: no TBID signing key (verify-only); DHT discovery only, self-registration disabled"
+            );
+        }
         let communerd = self.clone();
         let task = tokio::spawn(async move {
             communerd
@@ -1249,7 +1255,13 @@ impl Communerd {
     ) {
         let mut schedule = RegistrationSchedule::default();
         loop {
-            let confirmed = self.registration_state.is_confirmed();
+            let confirmed = registration::round_settled(
+                req.can_register(),
+                self.registration_state.is_confirmed(),
+                self.connection_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0,
+            );
             if let Err(e) = self
                 .registration_round(&cmd_tx, peer_id, &servers, &req, &mut schedule, confirmed)
                 .await
@@ -1319,7 +1331,7 @@ impl Communerd {
             );
             return Ok(());
         }
-        if schedule.should_put(confirmed) {
+        if req.can_register() && schedule.should_put(confirmed) {
             let record = req.signed_record(
                 peer_id,
                 &my_multiaddr,
@@ -1739,6 +1751,29 @@ impl communerdette::CommunerdetteHost for Communerd {
                 .get_calendar_slice(peer, tick_start, count)
                 .await
         }
+    }
+
+    async fn host_execute_latest_calendar_slice(
+        &self,
+        peer: &PeerAddr,
+        target_tbid: &str,
+        count: u64,
+    ) -> Result<Vec<ChrononRecord>, TransportError> {
+        if peer.peer_id.is_some() && self.p2p_cmd_tx().is_some() {
+            match self
+                .libp2p_transport
+                .get_latest_calendar_slice(peer, target_tbid, count)
+                .await
+            {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    tracing::debug!(%peer, ?e, "communerdette: libp2p latest slice failed, falling back");
+                }
+            }
+        }
+        self.transport
+            .get_latest_calendar_slice(peer, target_tbid, count)
+            .await
     }
 
     async fn host_execute_channel_bind_challenge(

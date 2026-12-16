@@ -133,6 +133,18 @@ mod tests {
             Ok(Vec::new())
         }
 
+        async fn get_latest_calendar_slice(
+            &self,
+            _peer: &PeerAddr,
+            _target_tbid: &str,
+            _count: u64,
+        ) -> Result<
+            Vec<foretias_core::foretias::ChrononRecord>,
+            crate::communerd::transport::TransportError,
+        > {
+            Ok(Vec::new())
+        }
+
         async fn ping(
             &self,
             _peer: &PeerAddr,

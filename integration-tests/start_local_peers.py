@@ -831,23 +831,25 @@ def cmd_peers(session):
     rows = []
     for p, st in zip(alive, results):
         if st is None:
-            rows.append((p["index"], p["rpc_port"], "?", "?"))
+            rows.append((p["index"], p["rpc_port"], "?", "?", "?"))
         else:
             rows.append((p["index"], p["rpc_port"], st.get("tick_count", "?"),
-                         st.get("peer_count", "?")))
+                         st.get("peer_count", "?"), _discovered_count(st)))
 
     print("")
-    header = f"{'Idx':>4}  {'RPC':>6}  {'Ticks':>8}  {'Peer Count':>11}"
+    header = (f"{'Idx':>4}  {'RPC':>6}  {'Ticks':>8}  {'Peer Count':>11}  "
+              f"{'Discovered':>10}")
     print(header)
     print("-" * len(header))
-    for idx, port, ticks, pc in rows:
-        print(f"{idx:>4}  {port:>6}  {str(ticks):>8}  {str(pc):>11}")
+    for idx, port, ticks, pc, disc in rows:
+        print(f"{idx:>4}  {port:>6}  {str(ticks):>8}  {str(pc):>11}  {str(disc):>10}")
 
     unreachable = sum(1 for r in results if r is None)
-    tick_values = [t for _, _, t, _ in rows
+    tick_values = [t for _, _, t, _, _ in rows
                    if isinstance(t, (int, float)) and not isinstance(t, bool)]
-    peer_counts = [c for _, _, _, c in rows
+    peer_counts = [c for _, _, _, c, _ in rows
                    if isinstance(c, (int, float)) and not isinstance(c, bool)]
+    discovered = [d for _, _, _, _, d in rows if isinstance(d, int)]
     print("")
     print(f"  Queried {len(rows)} peers, {unreachable} unreachable.")
     if tick_values:
@@ -857,7 +859,19 @@ def cmd_peers(session):
         stdev = statistics.pstdev(peer_counts) if len(peer_counts) > 1 else 0.0
         print(f"  Peer distribution:  min={min(peer_counts)}  max={max(peer_counts)}  "
               f"mean={statistics.mean(peer_counts):.1f}  stdev={stdev:.2f}")
+    if discovered:
+        print(f"  Discovered TBIDs:   min={min(discovered)}  max={max(discovered)}  "
+              f"mean={statistics.mean(discovered):.1f}")
     print("")
+
+
+def _discovered_count(status):
+    """Number of DHT-discovered TBIDs in a status dict, or "-" if not reported.
+
+    Older binaries do not return `discovered_tbids`; show "-" rather than fail.
+    """
+    tbids = status.get("discovered_tbids")
+    return len(tbids) if isinstance(tbids, list) else "-"
 
 
 def shutdown_peers(session, reason):

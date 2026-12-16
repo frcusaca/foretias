@@ -1155,8 +1155,14 @@ async fn toppoli_l2_verified() {
 ///
 /// Peer 0 stamps content via peer 1's server, verifies the ForetisRecord response
 /// is valid and contains the correct content hash.
+///
+/// Fails today (it used to pass by only logging the failure). Observed:
+/// Toppoli peers never DHT-register, so `line.stamp` cannot resolve peer 1's
+/// TBID ("TBID ... not found in DHT"). Expected next, once routed: the stamp
+/// gate fetches the stamp's mid-chain chronon as a one-record slice, which
+/// fails the D1 first-record rule (`ChainBreak`, as seen in swarm_cli stage c).
 #[tokio::test]
-#[ignore = "toppoli: L3 integration; run with --include-ignored"]
+#[ignore = "blocked: Toppoli peers have no TBID routing (no DHT registration, observed); D1: slice anchoring (LOCAL_SWARM_ENABLEMENT_SPEC §5) expected next"]
 async fn toppoli_l3_stamp() {
     let f = ToppliLivenessTest::setup(2).await;
 
@@ -1182,27 +1188,29 @@ async fn toppoli_l3_stamp() {
     )
     .await;
 
-    match result {
-        Ok(Ok(foretis)) => {
-            let inner = foretis.inner();
-            assert_eq!(
-                inner.tbid().to_hex(),
-                peer1_tbid.to_hex(),
-                "ForetisRecord TBID must match peer 1"
-            );
-            assert!(*inner.chronon_number() > 0, "chronon_number must be > 0");
-            tracing::info!(
-                chronon = inner.chronon_number(),
-                "toppoli_l3_stamp: stamp succeeded"
-            );
-        }
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "toppoli_l3_stamp: stamp failed — DHT or transport may not be ready");
-        }
-        Err(_) => {
-            tracing::warn!("toppoli_l3_stamp: stamp timed out");
-        }
-    }
+    let foretis = match result {
+        Ok(Ok(foretis)) => foretis,
+        Ok(Err(e)) => panic!("toppoli_l3_stamp: stamp via CommunerdetteLine failed: {e}"),
+        Err(_) => panic!("toppoli_l3_stamp: stamp timed out after 10 s"),
+    };
+    let inner = foretis.inner();
+    assert_eq!(
+        inner.tbid().to_hex(),
+        peer1_tbid.to_hex(),
+        "ForetisRecord TBID must match peer 1"
+    );
+    assert!(*inner.chronon_number() > 0, "chronon_number must be > 0");
+    let expected_hash = foretias_core::crypto_server::new_software(
+        foretias_core::crypto_server::ForetiasCurve::Ed25519,
+    )
+    .expect("crypto")
+    .sha256(&content)
+    .expect("sha256");
+    assert_eq!(
+        inner.content_hash().as_ref(),
+        expected_hash.bytes.as_slice(),
+        "ForetisRecord must carry the stamped content's hash"
+    );
 
     f.teardown().await;
 }

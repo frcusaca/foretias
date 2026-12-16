@@ -147,6 +147,14 @@ impl TimeFamilyServer {
     pub fn from_calendar(path: &str, listen_addr: &str) -> Result<Self, NodeError> {
         use foretias_core::crypto_server;
         use std::sync::Arc as StdArc;
+        // Dormant `--persist-path` names the saved calendar FILE (AGENTS.md §6),
+        // unlike a live server's persist directory.
+        if std::path::Path::new(path).is_dir() {
+            return Err(NodeError::InvalidInput(format!(
+                "dormant mode needs the saved calendar FILE (e.g. <dir>/<TBID_HEX>.json), \
+                 but {path} is a directory"
+            )));
+        }
         let crypto: StdArc<dyn crypto_server::CryptoServer> = StdArc::from(
             crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519)?,
         );
@@ -158,18 +166,17 @@ impl TimeFamilyServer {
         let noise_static_priv = Zeroizing::new(priv_key.bytes);
         priv_key.bytes.fill(0);
 
+        // `path` names the persisted calendar file; the calendar store and the
+        // mirrors live beside it, as they do under a live server's persist dir.
+        let persist_dir = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
         let calendar_store = {
-            let store_path = std::path::PathBuf::from(path).join("calendar_store.jsonl");
+            let store_path = persist_dir
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("calendar_store.jsonl");
             let encrypted = EncryptedJsonlCalendarStore::new(store_path, crypto.clone());
             CalendarStore::new(Arc::new(encrypted))
-        };
-
-        // `path` names the persisted calendar; mirrors go beside it.
-        let calendar_path = std::path::Path::new(path);
-        let persist_dir = if calendar_path.is_dir() {
-            Some(calendar_path)
-        } else {
-            calendar_path.parent().filter(|p| !p.as_os_str().is_empty())
         };
         let mirror_dir = mirror_store_dir(persist_dir, &cm.tbid());
 
@@ -673,6 +680,66 @@ mod tests {
             a, b,
             "peers with distinct persist paths must not share mirrors"
         );
+    }
+
+    /// A live server's calendar persisted under a fresh per-test directory.
+    /// Returns `(dir, calendar_file, live_tbid, live_tbn)`.
+    fn persisted_calendar(test: &str) -> (std::path::PathBuf, std::path::PathBuf, Tbid, String) {
+        let dir = std::env::temp_dir().join(format!("foretias_{test}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let live =
+            TimeFamilyServer::new_with_persist("127.0.0.1:0", 1_000_000_000, Some(dir.clone()))
+                .expect("live server");
+        live.chronomatter()
+            .stamp(b"persist me".to_vec(), "e".into())
+            .expect("stamp");
+        live.save().expect("save");
+        let file = dir.join(format!("{}.json", live.tbid().to_hex()));
+        assert!(file.is_file(), "save writes <dir>/<TBID_HEX>.json");
+        (dir, file, live.tbid(), live.tbn().to_string())
+    }
+
+    #[test]
+    fn dormant_server_speaks_for_the_loaded_calendar() {
+        let (dir, file, tbid, tbn) = persisted_calendar("dormant_identity");
+        let dormant = TimeFamilyServer::from_calendar(file.to_str().expect("utf-8"), "127.0.0.1:0")
+            .expect("dormant server");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dormant.is_dormant());
+        assert_eq!(dormant.tbid(), tbid, "dormant must not invent a fresh TBID");
+        assert_eq!(dormant.tbn(), tbn);
+        assert!(!dormant.chronomatter().has_tbid_signing_key());
+    }
+
+    #[test]
+    fn dormant_server_rejects_a_directory_with_an_explicit_error() {
+        let (dir, _file, _, _) = persisted_calendar("dormant_dir");
+        let result = TimeFamilyServer::from_calendar(dir.to_str().expect("utf-8"), "127.0.0.1:0");
+        let _ = std::fs::remove_dir_all(&dir);
+        match result {
+            Err(NodeError::InvalidInput(msg)) => {
+                assert!(msg.contains("FILE") && msg.contains("directory"), "{msg}")
+            }
+            Err(other) => panic!("expected InvalidInput, got {other}"),
+            Ok(_) => panic!("a directory must be rejected in dormant mode"),
+        }
+    }
+
+    #[test]
+    fn dormant_shutdown_save_leaves_loaded_calendar_untouched() {
+        let (dir, file, _, _) = persisted_calendar("dormant_save");
+        let before = std::fs::read(&file).expect("read before");
+        let dormant = TimeFamilyServer::from_calendar(file.to_str().expect("utf-8"), "127.0.0.1:0")
+            .expect("dormant server");
+        dormant.save().expect("dormant save is a no-op");
+        let after = std::fs::read(&file).expect("read after");
+        let entries = std::fs::read_dir(&dir).expect("read dir").count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            before, after,
+            "dormant shutdown must not rewrite the calendar"
+        );
+        assert_eq!(entries, 1, "dormant shutdown must not write new files");
     }
 
     #[test]
