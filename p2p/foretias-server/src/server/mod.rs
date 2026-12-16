@@ -424,7 +424,7 @@ impl CommunerdRpcHandler for TimeFamilyServer {
         jsonrpc_request_envelope.insert("params".into(), params);
         let req_val = serde_json::Value::Object(jsonrpc_request_envelope);
 
-        match process_request_from_value(self, req_val) {
+        match process_request_from_value(self, req_val).await {
             Ok(resp) => {
                 Ok(serde_json::to_value(&resp)
                     .map_err(|e| TransportError::Decode(e.to_string()))?)
@@ -441,9 +441,11 @@ async fn jsonrpc_handler(
     State(server): State<Arc<TimeFamilyServer>>,
     Json(req): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
-    let resp = process_request_from_value(&server, req).unwrap_or_else(|e| {
-        jsonrpc::JsonRpcResponse::error(None, jsonrpc::INTERNAL_ERROR, e.to_string())
-    });
+    let resp = process_request_from_value(&server, req)
+        .await
+        .unwrap_or_else(|e| {
+            jsonrpc::JsonRpcResponse::error(None, jsonrpc::INTERNAL_ERROR, e.to_string())
+        });
     Json(serde_json::to_value(resp).unwrap_or(serde_json::Value::Null))
 }
 
@@ -511,7 +513,7 @@ async fn handle_connection(
             break;
         }
 
-        let response = match process_request(&server, &line) {
+        let response = match process_request(&server, &line).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!("request processing error: {}", e);
@@ -574,7 +576,12 @@ async fn write_length_prefixed(
     Ok(())
 }
 
-pub(crate) fn process_request_from_value(
+/// Dispatch one JSON-RPC request to its handler.
+///
+/// Async because handlers that consult Communerd must `.await` it: every caller
+/// (Noise TCP per-connection runtime, libp2p inbound, axum) already runs inside a
+/// tokio runtime, where `Handle::current().block_on(..)` panics.
+pub(crate) async fn process_request_from_value(
     server: &TimeFamilyServer,
     req: serde_json::Value,
 ) -> Result<JsonRpcResponse, NodeError> {
@@ -605,10 +612,10 @@ pub(crate) fn process_request_from_value(
         "channel_bind_challenge" => Ok(handlers::handle_channel_bind_challenge(server, params)),
         "authenticated_ping" => Ok(handlers::handle_authenticated_ping(server, params)),
         "stamp" => Ok(handlers::handle_stamp(server, params)),
-        "route_stamp" => Ok(handlers::handle_route_stamp(server, params)),
-        "verify" => Ok(handlers::handle_verify(server, params)),
-        "status" => Ok(handlers::handle_status(server, params)),
-        "get_calendar_slice" => Ok(handlers::handle_get_calendar_slice(server, params)),
+        "route_stamp" => Ok(handlers::handle_route_stamp(server, params).await),
+        "verify" => Ok(handlers::handle_verify(server, params).await),
+        "status" => Ok(handlers::handle_status(server, params).await),
+        "get_calendar_slice" => Ok(handlers::handle_get_calendar_slice(server, params).await),
         "integrity_check" => Ok(handlers::handle_integrity_check(server, params)),
         "get_peer_score" => Ok(handlers::handle_get_peer_score(server, params)),
         "collision_status" => Ok(handlers::handle_collision_status(server, params)),
@@ -643,10 +650,13 @@ pub(crate) fn process_request_from_value(
     }
 }
 
-fn process_request(server: &TimeFamilyServer, line: &str) -> Result<JsonRpcResponse, NodeError> {
+async fn process_request(
+    server: &TimeFamilyServer,
+    line: &str,
+) -> Result<JsonRpcResponse, NodeError> {
     let req: serde_json::Value =
         serde_json::from_str(line).map_err(|e| NodeError::Internal(format!("JSON parse: {e}")))?;
-    process_request_from_value(server, req)
+    process_request_from_value(server, req).await
 }
 
 #[cfg(test)]
