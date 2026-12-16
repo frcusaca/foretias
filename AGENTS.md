@@ -593,9 +593,6 @@ cd p2p && cargo fmt --check                       # Must pass (no formatting cha
 **rustfmt configuration:** `max_width = 100`, `tab_spaces = 4`, `edition = "2021"`
 **cargo-geiger baseline:** foretias-server has 302/1,075 unsafe functions (expected — libp2p + FFI). foretias-core and foretias-client own code has 0/0 unsafe.
 
-**Known flaky tests:**
-- `snapshot_suite::tests::compare_mismatch_when_different` — PID collision in parallel runs. Passes when run individually.
-
 ## Development Rules
 
 **NEVER** start file changes for project Phase or larger WHEN any tests are broken.

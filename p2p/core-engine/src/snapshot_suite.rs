@@ -324,9 +324,27 @@ mod tests {
         assert!(matches!(result, Err(TestFailure::Pending { .. })));
     }
 
+    /// Per-test scratch directory.
+    ///
+    /// Tests in one binary share a PID and run in parallel threads, so a
+    /// PID-only name let `compare_passes_when_identical` remove the directory
+    /// `compare_mismatch_when_different` was still using. Keying on the test
+    /// name as well gives each test its own directory.
+    fn unique_test_dir(test_name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("snapsuite_test_{test_name}_{}", std::process::id()))
+    }
+
+    #[test]
+    fn unique_test_dirs_differ_per_test() {
+        assert_ne!(
+            unique_test_dir("compare_mismatch_when_different"),
+            unique_test_dir("compare_passes_when_identical")
+        );
+    }
+
     #[test]
     fn compare_mismatch_when_different() {
-        let dir = std::env::temp_dir().join(format!("snapsuite_test_{}", std::process::id()));
+        let dir = unique_test_dir("compare_mismatch_when_different");
         std::fs::create_dir_all(&dir).unwrap();
         let approved = dir.join("test_mismatch.snap");
         std::fs::write(&approved, "expected output").unwrap();
@@ -340,7 +358,7 @@ mod tests {
 
     #[test]
     fn compare_passes_when_identical() {
-        let dir = std::env::temp_dir().join(format!("snapsuite_test_{}", std::process::id()));
+        let dir = unique_test_dir("compare_passes_when_identical");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
