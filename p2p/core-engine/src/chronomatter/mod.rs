@@ -16,6 +16,7 @@ use crate::core::identity::PrivKeyHandle;
 use crate::crypto_server::CryptoServer;
 use crate::error::NodeError;
 use crate::foretias::callbacks::{MutualAttestObserver, TickObserver};
+use crate::foretias::tick::genesis_tbid_blob;
 use crate::foretias::tick::CalendarLookup;
 use crate::foretias::tick::StampedForetis;
 use crate::foretias::types::{Tbid, TbidSecret, TickNumber};
@@ -46,6 +47,13 @@ pub struct Chronomatter {
     /// Per-tick stamp counter — counts user-initiated stamps since last tick advance.
     /// Does not include auto-attestation itself, but may include mutual attestations.
     chronon_stamp_count: AtomicU64,
+    /// Serializes chronon production (stamp and daemon tick). Each produced
+    /// chronon takes the next number, generates its key, signs with the
+    /// current/previous keys by relative index and emits its record; without
+    /// this, a racing stamp and tick interleave those steps, so records reach
+    /// the observer out of order (and are dropped by the Calendar) or are signed
+    /// with another chronon's key.
+    production: Mutex<()>,
 }
 
 /// Result of building an auto-attestation: (signature, slow_signature, nonce, stamp_count).
@@ -77,6 +85,7 @@ impl Chronomatter {
             daemon_handle: Mutex::new(None),
             is_dormant: AtomicBool::new(false),
             chronon_stamp_count: AtomicU64::new(0),
+            production: Mutex::new(()),
         })
     }
 
@@ -111,6 +120,7 @@ impl Chronomatter {
             daemon_handle: Mutex::new(None),
             is_dormant: AtomicBool::new(true),
             chronon_stamp_count: AtomicU64::new(0),
+            production: Mutex::new(()),
         })
     }
 
@@ -295,10 +305,7 @@ impl Chronomatter {
         new_pub: [u8; 32],
         secret: &TbidSecret,
     ) -> Result<GenesisAttestationParts, NodeError> {
-        let mut genesis_blob = Vec::with_capacity(96 + 8 + new_pub.len());
-        genesis_blob.extend_from_slice(&self.tbid.raw_bytes());
-        genesis_blob.extend_from_slice(&tick.to_be_bytes());
-        genesis_blob.extend_from_slice(&new_pub);
+        let genesis_blob = genesis_tbid_blob(&self.tbid, tick, &new_pub);
         let genesis_sig = secret.sign(&genesis_blob).map_err(NodeError::Crypto)?;
         info!(
             genesis_blob_len = genesis_blob.len(),
@@ -394,6 +401,7 @@ impl Chronomatter {
             ));
         }
 
+        let _producing = self.production.lock();
         let tick = self.current_tick.fetch_add(1, SeqCst) + 1;
 
         // Increment stamp counter — this count is included in the auto-attestation blob
@@ -560,6 +568,7 @@ impl Chronomatter {
             return Ok(());
         }
 
+        let _producing = self.production.lock();
         let tick = self.current_tick.fetch_add(1, SeqCst) + 1;
 
         self.generate_and_store_keypair()?;
@@ -778,6 +787,48 @@ mod tests {
         let (cm, _last, calendar) = make_chronomatter();
         let results = cm.integrity_check(&*calendar.read(), None, None).unwrap();
         assert!(results.is_empty());
+    }
+
+    /// R9 probe: stamps racing daemon ticks must still give every chronon a
+    /// record, each stamp must verify under its own chronon's key, and the
+    /// chain must stay intact.
+    #[test]
+    fn concurrent_stamps_and_ticks_keep_chronon_records_consistent() {
+        const ROUNDS: usize = 300;
+        let (cm, _last, calendar) = make_chronomatter();
+        let stamps = std::thread::scope(|s| {
+            let ticker = s.spawn(|| {
+                for _ in 0..ROUNDS {
+                    cm.daemon_tick().unwrap();
+                }
+            });
+            let stamps: Vec<StampedForetis> = (0..ROUNDS)
+                .map(|i| cm.stamp(format!("c{i}").into_bytes(), "e".into()).unwrap())
+                .collect();
+            ticker.join().expect("ticker thread");
+            stamps
+        });
+        let cal = calendar.read();
+        let numbers: Vec<u64> = cal.ticks.iter().map(|t| t.chronon_number).collect();
+        let expected: Vec<u64> = (1..=(2 * ROUNDS) as u64).collect();
+        assert_eq!(
+            numbers, expected,
+            "every chronon (stamp or tick) has a record"
+        );
+        for (i, stamped) in stamps.iter().enumerate() {
+            let valid = cm
+                .verify(
+                    &stamped.foretis,
+                    &stamped.signature_bytes,
+                    &stamped.signature_algorithm,
+                    format!("c{i}").as_bytes(),
+                    &*cal,
+                )
+                .unwrap();
+            assert!(valid, "stamp {i} verifies under its own chronon record");
+        }
+        let pairs = cm.integrity_check(&*cal, None, None).unwrap();
+        assert!(pairs.iter().all(|&v| v), "auto-attestation chain intact");
     }
 
     #[test]

@@ -300,17 +300,19 @@ impl foretias_server::calendar::AttestationTargets for StaticTargets {
 /// 2. `get_chronon(u64::MAX)` ("latest") is not honored by
 ///    `handle_get_calendar_slice` (it filters `>= start`, so the slice is
 ///    empty).
-/// 3. Take 3 gate: `gate_chronon_records` verifies a lone record with
-///    `prev = None`, which only accepts chronon 1, and genesis with
-///    `tb_version >= 1` returns `CleanAuthError::NotYetImplemented`; so no
-///    remote record can become `CleanAuthenticated` in production.
-/// 4. A stamp consumes a chronon number that never gets a tick record, so
-///    `execute_stamp`'s `get(k, 1)` returns the *next* tick (or nothing),
-///    not the tick whose key made the stamp.
+/// 3. Take 3 gate: `gate_chronon_records` verifies the first record of a
+///    slice with `prev = None`, which only accepts a genesis. Genesis
+///    verification itself is restored (R8, Stream E); a lone mid-chain
+///    record (step 2's "latest", `execute_stamp`'s tick fetch for k > 1)
+///    still has no anchor — mid-chain anchoring is an open protocol decision.
+/// 4. (Resolved, R9 Stream E.) A stamp at chronon k produces record k and is
+///    signed by k's key; the recording path now fetches exactly k. A racing
+///    stamp and daemon tick could drop a record (Calendar append rejects
+///    out-of-order records); Chronomatter production is now serialized.
 /// 5. `inspect-attestations` re-verifies each attestation against the
 ///    serialized local tick, not against what was actually stamped.
 #[tokio::test]
-#[ignore = "blocked: Take 3 gate cannot authenticate non-genesis chronons (tb_version>=1 NotYetImplemented) and TBID routing needs DHT registration (R2)"]
+#[ignore = "blocked: TBID routing needs DHT registration (R2), and the Take 3 gate has no anchor for a lone mid-chain chronon (open protocol decision)"]
 async fn scheduled_attestation_records_external_attestation() {
     use foretias_server::server::TimeFamilyServer;
 

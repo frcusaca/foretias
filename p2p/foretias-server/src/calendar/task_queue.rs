@@ -548,10 +548,10 @@ async fn record_chronon_attestation(
     ctx: &WorkerContext,
 ) -> AttestationOutcome {
     let remote_chronon = *remote_foretis.inner().chronon_number();
-    // The stamp consumed `remote_chronon` itself (no tick record exists for
-    // it); ask for the remote's tick just before it. The calendar rejects
-    // the pair if the returned tick is later than the stamp.
-    let attester_tick_number = remote_chronon.saturating_sub(1).max(1);
+    // A stamp is its own chronon: the record carrying the key that signed it
+    // has the stamp's chronon number (R9, `ForetisRecord::signing_chronon`).
+    // The calendar rejects the pair unless the numbers match exactly.
+    let attester_tick_number = remote_foretis.inner().signing_chronon();
     let attester_tick = match line.get_chronon(attester_tick_number).await {
         Ok(tick) => tick,
         Err(e) => {
