@@ -239,3 +239,139 @@ async fn stamp_my_chronon_invalid_tbid() {
 
     handle.abort();
 }
+
+// ── Local Swarm Enablement R4: production wiring + scheduling ───────────────
+
+fn communerd_config(every_n_chronons: u64) -> foretias_core::config::CommunerdConfig {
+    foretias_core::config::CommunerdConfig {
+        mutual_attest: foretias_core::config::MutualAttestConfig {
+            peers: vec![],
+            every_n_chronons,
+            request_timeout_secs: 2,
+        },
+        ..Default::default()
+    }
+}
+
+/// Regression for R4: `start_daemon_arc` used to start the worker pool with
+/// `None` Communerd/Chronomatter, so every attestation handler skipped.
+/// It must wire both handles and take the period from the Communerd config
+/// (`--mutually-attest-every-chronons`).
+#[tokio::test]
+async fn production_pool_is_wired_for_attestation() {
+    use foretias_server::server::TimeFamilyServer;
+
+    let addr = format!("127.0.0.1:{}", find_available_port());
+    let server = Arc::new(
+        TimeFamilyServer::new(&addr, 100_000_000)
+            .expect("server")
+            .with_communerd(communerd_config(3)),
+    );
+    assert!(!server.calendar().attestation_wired());
+
+    server.start_daemon_arc();
+
+    assert!(
+        server.calendar().attestation_wired(),
+        "worker pool must hold Communerd + Chronomatter handles"
+    );
+    assert_eq!(server.calendar().attestation_every_n_chronons(), 3);
+    server.stop_daemon_arc();
+}
+
+struct StaticTargets(Vec<foretias_core::foretias::types::Tbid>);
+
+impl foretias_server::calendar::AttestationTargets for StaticTargets {
+    fn attestation_candidates(&self) -> Vec<foretias_core::foretias::types::Tbid> {
+        self.0.clone()
+    }
+}
+
+/// End-to-end R4 recording: three in-process servers over real TCP attest
+/// each other every chronon; each calendar must record >= 1 external
+/// attestation.
+///
+/// BLOCKED (2026-12-15). Observed: every run fails at step 2 with
+/// `TBID <hex> not found in DHT` (cause 1). Causes 2-5 are from code reading
+/// and would surface once cause 1 is fixed:
+/// 1. TBID routing: `CommunerdetteLine` resolves a TBID only through the DHT
+///    TBID index, which in-process servers without `enable_p2p` + working
+///    registration (Stream A, R2) never populate.
+/// 2. `get_chronon(u64::MAX)` ("latest") is not honored by
+///    `handle_get_calendar_slice` (it filters `>= start`, so the slice is
+///    empty).
+/// 3. Take 3 gate: `gate_chronon_records` verifies a lone record with
+///    `prev = None`, which only accepts chronon 1, and genesis with
+///    `tb_version >= 1` returns `CleanAuthError::NotYetImplemented`; so no
+///    remote record can become `CleanAuthenticated` in production.
+/// 4. A stamp consumes a chronon number that never gets a tick record, so
+///    `execute_stamp`'s `get(k, 1)` returns the *next* tick (or nothing),
+///    not the tick whose key made the stamp.
+/// 5. `inspect-attestations` re-verifies each attestation against the
+///    serialized local tick, not against what was actually stamped.
+#[tokio::test]
+#[ignore = "blocked: Take 3 gate cannot authenticate non-genesis chronons (tb_version>=1 NotYetImplemented) and TBID routing needs DHT registration (R2)"]
+async fn scheduled_attestation_records_external_attestation() {
+    use foretias_server::server::TimeFamilyServer;
+
+    // Surface the failing step: RUST_LOG=foretias_server::calendar=warn
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+
+    let servers: Vec<Arc<TimeFamilyServer>> = (0..3)
+        .map(|_| {
+            let addr = format!("127.0.0.1:{}", find_available_port());
+            Arc::new(
+                TimeFamilyServer::new(&addr, 100_000_000)
+                    .expect("server")
+                    .with_communerd(communerd_config(1)),
+            )
+        })
+        .collect();
+    let handles: Vec<_> = servers
+        .iter()
+        .map(|s| {
+            s.start_daemon_arc();
+            Arc::clone(s).start().expect("start TCP")
+        })
+        .collect();
+    let tbids: Vec<_> = servers.iter().map(|s| s.tbid()).collect();
+    for s in &servers {
+        let own = s.tbid();
+        let others = tbids.iter().copied().filter(|t| *t != own).collect();
+        s.calendar()
+            .enable_mutual_attestation(1, Arc::new(StaticTargets(others)));
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let all_recorded = || {
+        servers
+            .iter()
+            .all(|s| s.calendar().attestation_stats().recorded >= 1)
+    };
+    while !all_recorded() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    for s in &servers {
+        let stats = s.calendar().attestation_stats();
+        let recorded_in_calendar: usize = s
+            .calendar()
+            .inner()
+            .read()
+            .ticks()
+            .iter()
+            .map(|t| t.external_attestations().len())
+            .sum();
+        assert!(
+            stats.recorded >= 1 && recorded_in_calendar >= 1,
+            "no external attestation recorded: {stats:?}"
+        );
+    }
+    for (s, h) in servers.iter().zip(handles) {
+        s.stop_daemon_arc();
+        h.abort();
+    }
+}

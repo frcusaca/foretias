@@ -927,7 +927,17 @@ impl Communerd {
         communerd: &Communerd,
     ) {
         if key.to_vec().ends_with(b"/peers/v1") {
-            Self::handle_peer_records(records, crypto, clock, peer_pool).await;
+            let validated = Self::handle_peer_records(records, crypto, clock, peer_pool).await;
+            // A discovered peer's registration also binds its TBID: index it
+            // so Calendar can select it as a mutual-attestation target and a
+            // CommunerdetteLine can route to it (Local Swarm R4).
+            for peer_record in validated {
+                let tbid_hex = peer_record.tbid.clone();
+                tbid_index
+                    .write()
+                    .insert(tbid_hex.clone(), peer_record.clone());
+                communerd.bridge_dht_to_communerdette(&tbid_hex, &peer_record);
+            }
         }
         let key_bytes = key.to_vec();
         if !key_bytes.ends_with(b"/v1") {
@@ -946,12 +956,14 @@ impl Communerd {
         }
     }
 
+    /// Add signature-validated peer registrations to the pool; returns them.
     async fn handle_peer_records(
         records: &[libp2p::kad::Record],
         crypto: &Arc<dyn CryptoServer>,
         clock: &Arc<dyn Clock>,
         peer_pool: &PeerPool,
-    ) {
+    ) -> Vec<PeerRegistrationRecord> {
+        let mut validated = Vec::new();
         for record in records {
             let Ok(peer_record) = serde_json::from_slice::<PeerRegistrationRecord>(&record.value)
             else {
@@ -971,7 +983,9 @@ impl Communerd {
             };
             peer_pool.add_peer(peer_addr).await;
             tracing::info!(component = "communerd", peer = %peer_record.peer_id, "communerd: DHT-discovered peer added to pool");
+            validated.push(peer_record);
         }
+        validated
     }
 
     async fn handle_tbid_records(
@@ -1289,6 +1303,16 @@ impl Communerd {
             record: tbid_record,
         });
         tracing::debug!(component = "communerd", peer = %peer_id, "communerd: self-registration refreshed");
+    }
+
+    /// TBIDs that have a signature-validated DHT registration in the local
+    /// index. Used by Calendar to pick mutual-attestation targets.
+    pub fn discovered_tbids(&self) -> Vec<Tbid> {
+        self.tbid_index
+            .read()
+            .keys()
+            .filter_map(|hex| Tbid::from_hex(hex).ok())
+            .collect()
     }
 
     pub fn lookup_tbid_cached(&self, tbid_hex: &str) -> Option<PeerRegistrationRecord> {

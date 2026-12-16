@@ -1,6 +1,8 @@
 //! In-memory Calendar with append-only tick records.
 
-use super::tick::{verify_pair, CalendarLookup, ChrononRecord};
+use super::clean_auth::CleanAuthenticated;
+use super::external_attestation::ExternalAttestationRecord;
+use super::tick::{verify_pair, CalendarLookup, ChrononRecord, ForetisRecord};
 use super::types::Tbid;
 use crate::crypto_server::CryptoServer;
 use crate::error::NodeError;
@@ -267,6 +269,63 @@ impl Calendar {
             "tick number {} not found for external attestation",
             chronon_number
         )))
+    }
+
+    /// Record a remote peer's mutual-attestation stamp on one of our ticks.
+    ///
+    /// Both inputs must have passed the Take 3 inbound gate (hence the
+    /// `CleanAuthenticated` types): `attester_foretis` is the remote TBID's
+    /// stamp and `attester_tick` is the remote's recorded tick at stamping
+    /// time. A stamp consumes its own chronon number, which never gets a
+    /// tick record, so the tick is at or before the stamp's chronon.
+    ///
+    /// # Errors
+    /// Returns `NodeError::InvalidInput` when the stamp and tick disagree on
+    /// TBID, when the tick is later than the stamp, when the attester is this calendar's own TBID, or when
+    /// the stamp carries no gate-verified signature. Returns
+    /// `NodeError::Internal` when `local_chronon` is not in this calendar.
+    #[must_use = "recording an attestation may fail; the error must be handled"]
+    pub fn record_external_attestation(
+        &mut self,
+        local_chronon: u64,
+        attester_foretis: &CleanAuthenticated<ForetisRecord>,
+        attester_tick: &CleanAuthenticated<ChrononRecord>,
+        received_at_ns: u64,
+    ) -> Result<(), NodeError> {
+        let foretis = attester_foretis.inner();
+        let tick = attester_tick.inner();
+        if foretis.tbid != tick.tbid {
+            return Err(NodeError::InvalidInput(
+                "attester stamp and attester tick have different TBIDs".into(),
+            ));
+        }
+        if tick.chronon_number > foretis.chronon_number {
+            return Err(NodeError::InvalidInput(
+                "attester tick is later than the attester stamp".into(),
+            ));
+        }
+        if foretis.tbid == self.tbid {
+            return Err(NodeError::InvalidInput(
+                "a calendar cannot record its own TBID as an external attester".into(),
+            ));
+        }
+        let (Some(signature), Some(algorithm)) = (
+            attester_foretis.signature_bytes(),
+            attester_foretis.signature_algorithm(),
+        ) else {
+            return Err(NodeError::InvalidInput(
+                "attester stamp carries no gate-verified signature".into(),
+            ));
+        };
+        let record = ExternalAttestationRecord::builder()
+            .attester_tbid(foretis.tbid.to_hex())
+            .foretis(foretis.clone())
+            .signature(signature.to_vec().into())
+            .signature_algorithm(algorithm.to_string())
+            .attester_tick_record(tick.clone())
+            .received_at_ns(received_at_ns)
+            .build()?;
+        self.add_external_attestation(local_chronon, record)
     }
 }
 
@@ -790,5 +849,167 @@ mod tests {
     fn test_tick_at_empty_calendar() {
         let cal = Calendar::new(Tbid::from_raw([0u8; 96]), "test");
         assert!(cal.tick_at(1).is_none());
+    }
+
+    // ── Mutual attestation recording (Local Swarm Enablement R4) ────────────
+
+    fn remote_tick(tbid: Tbid, chronon_number: u64) -> CleanAuthenticated<ChrononRecord> {
+        let mut tick = make_tick(chronon_number);
+        tick.tbid = tbid;
+        CleanAuthenticated::from_trusted(tick)
+    }
+
+    fn remote_stamp(
+        tbid: Tbid,
+        chronon_number: u64,
+        signed: bool,
+    ) -> CleanAuthenticated<ForetisRecord> {
+        let foretis = ForetisRecord {
+            chronon_number,
+            content_hash: [7u8; 32].into(),
+            tbid,
+            echo: "attest-3".to_string(),
+            tbn: "remote".to_string(),
+            time_being_reference_time: "UE+1ns".to_string(),
+        };
+        let signatures = if signed {
+            vec![crate::foretias::clean_auth::SignatureEntry::new(
+                crate::foretias::clean_auth::SignerRole::Chronomatter,
+                tbid.to_hex(),
+                crate::foretias::clean_auth::SigAlgorithm::Ed25519,
+                vec![9u8; 64],
+            )]
+        } else {
+            Vec::new()
+        };
+        CleanAuthenticated::for_test_with_signatures(foretis, signatures)
+    }
+
+    fn local_calendar() -> Calendar {
+        let mut cal = Calendar::new(Tbid::from_raw([0x11; 96]), "local");
+        for n in 1..=3 {
+            cal.append(make_tick(n)).unwrap();
+        }
+        cal
+    }
+
+    #[test]
+    fn record_external_attestation_attaches_to_local_tick() {
+        let mut cal = local_calendar();
+        let remote = Tbid::from_raw([0x22; 96]);
+        cal.record_external_attestation(
+            2,
+            &remote_stamp(remote, 40, true),
+            &remote_tick(remote, 40),
+            123,
+        )
+        .expect("record");
+        let tick = cal.tick_at(2).expect("tick 2");
+        assert_eq!(tick.external_attestations.len(), 1);
+        let att = &tick.external_attestations[0];
+        assert_eq!(att.attester_tbid(), remote.to_hex());
+        assert_eq!(*att.foretis().chronon_number(), 40);
+        assert_eq!(att.signature().len(), 64);
+        assert_eq!(att.signature_algorithm(), "Ed25519");
+        assert_eq!(*att.attester_tick_record().chronon_number(), 40);
+        assert_eq!(*att.received_at_ns(), 123);
+        assert!(cal.tick_at(1).unwrap().external_attestations.is_empty());
+    }
+
+    #[test]
+    fn record_external_attestation_rejects_unknown_local_tick() {
+        let mut cal = local_calendar();
+        let remote = Tbid::from_raw([0x22; 96]);
+        let result = cal.record_external_attestation(
+            99,
+            &remote_stamp(remote, 40, true),
+            &remote_tick(remote, 40),
+            0,
+        );
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn record_external_attestation_rejects_tbid_mismatch() {
+        let mut cal = local_calendar();
+        let result = cal.record_external_attestation(
+            2,
+            &remote_stamp(Tbid::from_raw([0x22; 96]), 40, true),
+            &remote_tick(Tbid::from_raw([0x33; 96]), 40),
+            0,
+        );
+        assert!(matches!(result, Err(NodeError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn record_external_attestation_rejects_tick_after_stamp() {
+        let mut cal = local_calendar();
+        let remote = Tbid::from_raw([0x22; 96]);
+        let result = cal.record_external_attestation(
+            2,
+            &remote_stamp(remote, 40, true),
+            &remote_tick(remote, 41),
+            0,
+        );
+        assert!(matches!(result, Err(NodeError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn record_external_attestation_accepts_tick_before_stamp() {
+        // Stamps consume their own chronon number; the attester's recorded
+        // tick at stamping time precedes it.
+        let mut cal = local_calendar();
+        let remote = Tbid::from_raw([0x22; 96]);
+        cal.record_external_attestation(
+            2,
+            &remote_stamp(remote, 40, true),
+            &remote_tick(remote, 39),
+            0,
+        )
+        .expect("record");
+        assert_eq!(cal.tick_at(2).unwrap().external_attestations.len(), 1);
+    }
+
+    #[test]
+    fn record_external_attestation_rejects_self_attestation() {
+        let mut cal = local_calendar();
+        let own = Tbid::from_raw([0x11; 96]);
+        let result = cal.record_external_attestation(
+            2,
+            &remote_stamp(own, 40, true),
+            &remote_tick(own, 40),
+            0,
+        );
+        assert!(matches!(result, Err(NodeError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn record_external_attestation_rejects_unsigned_stamp() {
+        let mut cal = local_calendar();
+        let remote = Tbid::from_raw([0x22; 96]);
+        let result = cal.record_external_attestation(
+            2,
+            &remote_stamp(remote, 40, false),
+            &remote_tick(remote, 40),
+            0,
+        );
+        assert!(matches!(result, Err(NodeError::InvalidInput(_))));
+        assert!(cal.tick_at(2).unwrap().external_attestations.is_empty());
+    }
+
+    #[test]
+    fn recorded_attestation_survives_save_and_load() {
+        let mut cal = local_calendar();
+        let remote = Tbid::from_raw([0x22; 96]);
+        cal.record_external_attestation(
+            3,
+            &remote_stamp(remote, 40, true),
+            &remote_tick(remote, 40),
+            5,
+        )
+        .expect("record");
+        let json = serde_json::to_string(&cal).expect("serialize");
+        let loaded: Calendar = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(loaded.tick_at(3).unwrap().external_attestations.len(), 1);
     }
 }
