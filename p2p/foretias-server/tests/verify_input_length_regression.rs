@@ -11,7 +11,8 @@
 //!   second record reached `verify_pair` → `verify_with` with the genesis'
 //!   attacker-chosen `public_key` (here 1 byte) and `signature_algorithm`.
 //!
-//! The handlers are called directly; the same functions serve Noise TCP,
+//! The handlers are called directly (`handle_verify` is async since Stream B
+//! removed the nested `block_on`); the same functions serve Noise TCP,
 //! HTTP `/jsonrpc` and the libp2p request-response path via
 //! `process_request_from_value`.
 
@@ -46,8 +47,8 @@ fn assert_not_valid(resp: &foretias_server::server::jsonrpc::JsonRpcResponse, wh
     assert_ne!(valid, Some(true), "{what}: must not report valid");
 }
 
-#[test]
-fn verify_without_signature_does_not_panic() {
+#[tokio::test]
+async fn verify_without_signature_does_not_panic() {
     let server = make_server();
     let content = b"length-regression";
     let foretis = stamp(&server, content);
@@ -57,7 +58,8 @@ fn verify_without_signature_does_not_panic() {
     let resp = handle_verify(
         &server,
         json!({ "content": hex::encode(content), "foretis": foretis }),
-    );
+    )
+    .await;
     assert_not_valid(&resp, "missing signature");
 
     for len in [1usize, 63, 65] {
@@ -69,13 +71,14 @@ fn verify_without_signature_does_not_panic() {
                 "signature": hex::encode(vec![0u8; len]),
                 "signature_algorithm": "Ed25519",
             }),
-        );
+        )
+        .await;
         assert_not_valid(&resp, &format!("Ed25519 signature of {len} bytes"));
     }
 }
 
-#[test]
-fn verify_with_oversized_pq_signature_does_not_panic() {
+#[tokio::test]
+async fn verify_with_oversized_pq_signature_does_not_panic() {
     let server = make_server();
     let content = b"length-regression-pq";
     let foretis = stamp(&server, content);
@@ -94,7 +97,8 @@ fn verify_with_oversized_pq_signature_does_not_panic() {
                 "signature": oversized,
                 "signature_algorithm": alg,
             }),
-        );
+        )
+        .await;
         assert_not_valid(&resp, alg);
     }
 }
