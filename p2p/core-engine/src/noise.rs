@@ -43,7 +43,9 @@ impl NoiseSession {
     ///
     /// # Arguments
     /// * `static_priv` - 32-byte Ed25519 static private key (used to derive X25519 key)
-    /// * `their_static_pub` - Optional remote static public key (None for Noise_XX)
+    /// * `their_static_pub` - Optional pinned remote X25519 static key: the handshake fails
+    ///   with `CryptoError::BadKey` if the peer presents any other key (all-zero is rejected).
+    ///   `None` = unpinned XX (identity must then be authenticated at a higher layer).
     pub fn new_initiator(
         static_priv: &[u8; 32],
         their_static_pub: Option<&[u8; 32]>,
@@ -55,7 +57,9 @@ impl NoiseSession {
     ///
     /// # Arguments
     /// * `static_priv` - 32-byte Ed25519 static private key
-    /// * `their_static_pub` - Optional remote static public key (None for Noise_XX)
+    /// * `their_static_pub` - Optional pinned remote X25519 static key: the handshake fails
+    ///   with `CryptoError::BadKey` if the peer presents any other key (all-zero is rejected).
+    ///   `None` = unpinned XX (identity must then be authenticated at a higher layer).
     pub fn new_responder(
         static_priv: &[u8; 32],
         their_static_pub: Option<&[u8; 32]>,
@@ -67,7 +71,9 @@ impl NoiseSession {
     ///
     /// # Arguments
     /// * `handle` - PrivKeyHandle (private key bytes never leave C memory)
-    /// * `their_static_pub` - Optional remote static public key (None for Noise_XX)
+    /// * `their_static_pub` - Optional pinned remote X25519 static key: the handshake fails
+    ///   with `CryptoError::BadKey` if the peer presents any other key (all-zero is rejected).
+    ///   `None` = unpinned XX (identity must then be authenticated at a higher layer).
     pub fn new_initiator_with_handle(
         handle: &PrivKeyHandle,
         their_static_pub: Option<&[u8; 32]>,
@@ -79,7 +85,9 @@ impl NoiseSession {
     ///
     /// # Arguments
     /// * `handle` - PrivKeyHandle (private key bytes never leave C memory)
-    /// * `their_static_pub` - Optional remote static public key (None for Noise_XX)
+    /// * `their_static_pub` - Optional pinned remote X25519 static key: the handshake fails
+    ///   with `CryptoError::BadKey` if the peer presents any other key (all-zero is rejected).
+    ///   `None` = unpinned XX (identity must then be authenticated at a higher layer).
     pub fn new_responder_with_handle(
         handle: &PrivKeyHandle,
         their_static_pub: Option<&[u8; 32]>,
