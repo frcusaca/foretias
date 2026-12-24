@@ -101,8 +101,18 @@ Between family members (internal calls), there is implicit trust — no signatur
 | Component | Key Type | Generated | Persisted | Signs |
 |-----------|----------|-----------|-----------|-------|
 | Chronomatter | Per-tick Ed25519 keypairs | On each tick | No (max 2 retained) | Tick records, auto-attestations |
+| Chronomatter | TBID dual key (Ed25519 ‖ SLH-DSA) | With the TBID, at Chronomatter creation | No (a Chronomatter loaded from a persisted calendar — dormant / verify-only — has none) | Genesis; DHT `PeerRegistrationRecord`s (Ed25519 half only, see below) |
 | Calendar | Session Ed25519 key | On Calendar creation | No (per-session) | Foretis for mutual attestation |
-| Communerd | DHT registration key | On DHT registration | Via PeerRegistrationRecord | DHT records |
+| Communerd | Session Ed25519 key + libp2p transport identity (Ed25519) | On Communerd creation / swarm start | No | Collision heartbeats, probity reports; libp2p Noise / gossipsub transport authentication. **Never** a record that claims a TBID. |
+
+**DHT registration records are signed by Chronomatter, not Communerd** (LOCAL_SWARM_ENABLEMENT_SPEC §5 D7).
+A `PeerRegistrationRecord` claims a TBID, and consumers (`validate_peer_registration`) verify it against
+that TBID's Ed25519 half, so only the TBID owner can produce a valid one; a record signed with a Communerd
+key would always fail validation, and Communerd signing for the TBID would break Signing Rule 4. Chronomatter
+signs the record's `canonical_payload()` through `RegistrationSigner` (`communerd/registration.rs`) and
+Communerd only relays the signed bytes. Only the 64-byte Ed25519 prefix of the TBID signature is carried, so
+the record stays small and verifiable with `verify_with(…, "Ed25519", …)`. A node without its TBID signing
+key (dormant / verify-only) cannot register; it only discovers. Unsigned records are rejected (D8).
 
 ### Signing Rules
 
@@ -116,7 +126,8 @@ Between family members (internal calls), there is implicit trust — no signatur
 
 - Chronomatter: `p2p/core-engine/src/chronomatter/mod.rs` — `sign_tbid_message()`, `generate_and_store_keypair()`
 - Calendar: `p2p/foretias-server/src/calendar/mod.rs` — `sign_foretis()`, `calendar_public_key()`
-- Communerd: `p2p/foretias-server/src/communerd/mod.rs` — DHT registration signing via `PeerRegistrationRecord`
+- Communerd: `p2p/foretias-server/src/communerd/mod.rs` — heartbeat / probity signing with its session key; relays (never signs) Chronomatter-signed `PeerRegistrationRecord`s (`communerd/registration.rs`)
+- Chronomatter (DHT registration): `p2p/foretias-server/src/communerd/registration.rs` — `impl RegistrationSigner for Chronomatter`
 
 ---
 

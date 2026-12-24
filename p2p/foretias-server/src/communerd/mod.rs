@@ -132,9 +132,8 @@ impl GossipLoopConfig {
 /// Peer registration record stored in the DHT for self-registration and peer discovery.
 ///
 /// The `signature` field is an Ed25519 signature over `canonical_payload()` produced
-/// by the TBID owner's signing key. Records without a signature are accepted under
-/// a legacy compatibility window; tighten to required after all peers upgrade
-/// (TODO(post-v0.7): require signature).
+/// by the TBID owner's signing key. Records without a signature are rejected
+/// (D8: the legacy unsigned-record window is closed).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PeerRegistrationRecord {
     pub(crate) peer_id: String,
@@ -145,9 +144,8 @@ pub struct PeerRegistrationRecord {
     pub(crate) registered_at_ns: u64,
     #[serde(default = "default_capabilities")]
     pub(crate) capabilities: Vec<PeerCapability>,
-    /// Ed25519 signature over canonical_payload(). `#[serde(default)]` allows
-    /// legacy un-signed records from pre-signing peers to deserialize; the
-    /// consume path treats empty as "legacy" and logs a warn.
+    /// Ed25519 signature over canonical_payload(). `#[serde(default)]` lets a
+    /// legacy un-signed record deserialize so validation can reject it by name.
     #[serde(default)]
     pub(crate) signature: Vec<u8>,
 }
@@ -258,8 +256,9 @@ impl PeerRegistrationRecord {
 /// fails structural or signature validation, and Err for an unexpected crypto error
 /// (caller treats both Ok(false) and Err the same: skip the record with a warn log).
 ///
-/// Legacy compatibility (transitional): a record with `signature.is_empty()` is
-/// accepted with a debug log. TODO(post-v0.7): drop the legacy branch and reject.
+/// The TBID must be a well-formed 96-byte TBID, and the signature is required:
+/// a legacy unsigned record proves nothing about who published it, so it is
+/// rejected (D8; the transitional legacy-compat window is closed).
 #[doc(hidden)]
 pub fn validate_peer_registration(
     record: &PeerRegistrationRecord,
@@ -269,7 +268,7 @@ pub fn validate_peer_registration(
     if record.peer_id.is_empty() {
         return Ok(false);
     }
-    if record.tbid.len() < 64 || record.tbid.chars().any(|c| !c.is_ascii_hexdigit()) {
+    if Tbid::from_hex(&record.tbid).is_err() {
         return Ok(false);
     }
     if record.json_rpc.is_empty() {
@@ -278,11 +277,11 @@ pub fn validate_peer_registration(
 
     // Signature check.
     if record.signature.is_empty() {
-        tracing::debug!(
+        tracing::warn!(
             tbid = %record.tbid,
-            "DHT record without signature (pre-signing peer); accepted under legacy compat"
+            "DHT record without signature (legacy); discarding"
         );
-        return Ok(true);
+        return Ok(false);
     }
     let pubkey = match hex::decode(&record.tbid) {
         Ok(b) => b,
@@ -317,35 +316,6 @@ enum Admission {
     Known,
     /// Pool is at `--max-discovered-peers`: skip.
     AtCapacity,
-}
-
-/// Decode and validate one `/peers/v1` DHT value; `None` if it must be skipped.
-///
-/// Rejects undecodable values, records failing `validate_peer_registration`
-/// (logged at WARN), and the local node's own record.
-fn discovered_registration(
-    value: &[u8],
-    crypto: &dyn CryptoServer,
-    local_peer_id: Option<&str>,
-) -> Option<PeerRegistrationRecord> {
-    let Ok(record) = serde_json::from_slice::<PeerRegistrationRecord>(value) else {
-        tracing::warn!(
-            component = "communerd",
-            "communerd: undecodable DHT peer record, skipping"
-        );
-        return None;
-    };
-    match validate_peer_registration(&record, crypto) {
-        Ok(true) => {}
-        Ok(false) | Err(_) => {
-            tracing::warn!(component = "communerd", peer_id = %record.peer_id, "communerd: DHT peer record failed validation, skipping");
-            return None;
-        }
-    }
-    if local_peer_id == Some(record.peer_id.as_str()) {
-        return None;
-    }
-    Some(record)
 }
 
 /// Communerd — all P2P traffic flows through this component.
@@ -881,18 +851,20 @@ impl Communerd {
                     Self::handle_dht_peer_discovered(&peer_id, &peer_pool, &clock, &communerd)
                         .await;
                 }
+                NetworkEvent::ProvidersFound { key, providers } => {
+                    communerd
+                        .handle_providers_found(&key, &providers, &peer_pool, &clock)
+                        .await;
+                }
                 NetworkEvent::ListenReady { multiaddr } => {
                     communerd.record_listen_addr(multiaddr);
                 }
                 NetworkEvent::RecordPutOk { key } => {
-                    if key.to_vec().ends_with(b"/peers/v1") {
-                        if !communerd.registration_state.is_confirmed() {
-                            tracing::info!(
-                                component = "communerd",
-                                "communerd: DHT self-registration confirmed"
-                            );
-                        }
-                        communerd.registration_state.mark_confirmed();
+                    if communerd.registration_state.confirm_put(&key) {
+                        tracing::info!(
+                            component = "communerd",
+                            "communerd: DHT self-registration confirmed"
+                        );
                     }
                 }
                 NetworkEvent::RecordPutError { key, error } => {
@@ -962,9 +934,11 @@ impl Communerd {
         pending_family_lookups: &PendingFamilyLookupMap,
         communerd: &Communerd,
     ) {
-        if key.to_vec().ends_with(b"/peers/v1") {
-            Self::handle_peer_records(records, crypto, clock, peer_pool, tbid_index, communerd)
-                .await;
+        if let Some(key_owner) = registration::peer_record_key_owner(key) {
+            Self::handle_peer_records(
+                &key_owner, records, crypto, clock, peer_pool, tbid_index, communerd,
+            )
+            .await;
         }
         let key_bytes = key.to_vec();
         if !key_bytes.ends_with(b"/v1") {
@@ -983,13 +957,16 @@ impl Communerd {
         }
     }
 
-    /// Admit validated `/peers/v1` registration records into the peer pool.
+    /// Admit validated per-peer registration records into the peer pool.
     ///
-    /// Skips records that fail signature validation, the node's own record
-    /// (so discovery cannot count itself), and anything beyond the
-    /// `--max-discovered-peers` cap. Valid records also feed the TBID index and
-    /// Communerdette route candidates, exactly as `/tbid/` records do.
+    /// `key_owner` is the PeerId the record key belongs to. Skips anything
+    /// [`registration::accept_peer_record`] rejects (oversized, undecodable,
+    /// unsigned/invalid, stored under another peer's key, own record) and
+    /// anything beyond the `--max-discovered-peers` cap. Valid records also
+    /// feed the TBID index and Communerdette route candidates, exactly as
+    /// `/tbid/` records do.
     async fn handle_peer_records(
+        key_owner: &libp2p::PeerId,
         records: &[libp2p::kad::Record],
         crypto: &Arc<dyn CryptoServer>,
         clock: &Arc<dyn Clock>,
@@ -999,12 +976,20 @@ impl Communerd {
         >,
         communerd: &Communerd,
     ) {
-        let local_peer_id = communerd.local_peer_id().map(|p| p.to_string());
+        let local_peer_id = communerd.local_peer_id();
         for record in records {
-            let Some(peer_record) =
-                discovered_registration(&record.value, crypto.as_ref(), local_peer_id.as_deref())
-            else {
-                continue;
+            let peer_record = match registration::accept_peer_record(
+                &record.value,
+                key_owner,
+                crypto.as_ref(),
+                local_peer_id.as_ref(),
+            ) {
+                Ok(r) => r,
+                Err(registration::RecordRejection::OwnRecord) => continue,
+                Err(reason) => {
+                    tracing::warn!(component = "communerd", peer = %key_owner, ?reason, "communerd: DHT registration record rejected, skipping");
+                    continue;
+                }
             };
             tbid_index
                 .write()
@@ -1086,6 +1071,34 @@ impl Communerd {
         if let Some((_key, sender)) = pending_lookups.lock().drain().next() {
             let result = valid_results.into_iter().next();
             let _ = sender.send(result);
+        }
+    }
+
+    /// Route a GET_PROVIDERS step: registry providers are fetched by their
+    /// per-peer registration key (D8); providers of any other key keep the
+    /// capability-provider path.
+    async fn handle_providers_found(
+        &self,
+        key: &kad::RecordKey,
+        providers: &[libp2p::PeerId],
+        peer_pool: &PeerPool,
+        clock: &Arc<dyn Clock>,
+    ) {
+        let namespace = self.namespace();
+        if *key != registration::registry_key(&namespace) {
+            for peer_id in providers {
+                Self::handle_dht_peer_discovered(peer_id, peer_pool, clock, self).await;
+            }
+            return;
+        }
+        let Some(cmd_tx) = self.p2p_cmd_tx.get() else {
+            return;
+        };
+        let local = self.local_peer_id();
+        for peer_id in providers.iter().filter(|p| Some(**p) != local) {
+            let _ = cmd_tx.send(SwarmCommand::GetRecord {
+                key: registration::peer_record_key(&namespace, peer_id),
+            });
         }
     }
 
@@ -1204,6 +1217,7 @@ impl Communerd {
         if self.registration_task.get().is_some() {
             return Ok(());
         }
+        self.registration_state.set_own_key(req.peer_key(&peer_id));
         if !req.can_register() {
             tracing::info!(
                 component = "communerd",
@@ -1310,12 +1324,11 @@ impl Communerd {
             }
         }
         cmd_tx.send(SwarmCommand::Bootstrap).map_err(|_| closed())?;
-        // Discover before publishing: the shared `/peers/v1` key is
-        // last-writer-wins per storing node, so reading remote stores before
-        // this round's PUT lands keeps other peers' records visible.
+        // D8: every registered family provides the registry key; each
+        // provider's own record is then fetched by its per-peer key.
         cmd_tx
-            .send(SwarmCommand::GetRecord {
-                key: req.peers_key(),
+            .send(SwarmCommand::GetProviders {
+                key: req.registry_key(),
             })
             .map_err(|_| closed())?;
         if self
@@ -2163,14 +2176,14 @@ mod tests {
 
     // ── Local Swarm Enablement R2/R6: discovery admission ───────────────────
 
-    /// Signed `/peers/v1` value for a fresh TBID owned by `secret`.
-    fn signed_peer_value(peer_id: &str, rpc: &str) -> Vec<u8> {
+    /// Signed registration value for a fresh TBID, as Chronomatter signs it.
+    fn signed_peer_value(peer_id: &libp2p::PeerId, rpc: &str) -> (Tbid, Vec<u8>) {
         let (tbid, secret) =
             foretias_core::foretias::types::TbidSecret::generate().expect("tbid keypair");
         let mut record = PeerRegistrationRecord::new(
             peer_id.to_string(),
             tbid.to_hex(),
-            "/ip4/127.0.0.1/tcp/16100".to_string(),
+            "/ip4/127.0.0.1/tcp/47380".to_string(),
             rpc.to_string(),
             1_000_000_000,
             1,
@@ -2178,37 +2191,103 @@ mod tests {
         );
         let sig = secret.sign(&record.canonical_payload()).expect("tbid sign");
         record.set_signature(sig.as_bytes()[..64].to_vec());
-        serde_json::to_vec(&record).expect("serialize")
+        (tbid, serde_json::to_vec(&record).expect("serialize"))
     }
 
     #[test]
-    fn discovered_registration_skips_own_record() {
+    fn chronomatter_signed_registration_is_accepted_under_its_key() {
         let communerd = Communerd::new(make_config());
         let crypto = communerd.crypto_server();
-        let value = signed_peer_value("12D3KooWself", "127.0.0.1:6100");
-        assert!(
-            discovered_registration(&value, crypto.as_ref(), Some("12D3KooWself")).is_none(),
-            "own registration record must not count as a discovered peer"
-        );
-        assert!(
-            discovered_registration(&value, crypto.as_ref(), Some("12D3KooWother")).is_some(),
-            "another node's valid record must be admitted"
-        );
+        let peer = libp2p::PeerId::random();
+        let (tbid, value) = signed_peer_value(&peer, "127.0.0.1:47381");
+        let record = registration::accept_peer_record(&value, &peer, crypto.as_ref(), None)
+            .expect("TBID-owner-signed record accepted");
+        assert_eq!(record.tbid(), tbid.to_hex());
     }
 
-    #[test]
-    fn discovered_registration_rejects_tampered_and_garbage() {
+    fn kad_record(key: &kad::RecordKey, value: Vec<u8>) -> kad::Record {
+        kad::Record {
+            key: key.clone(),
+            value,
+            publisher: None,
+            expires: None,
+        }
+    }
+
+    /// D8 regression: malformed, oversized, unsigned and replayed records must
+    /// never stop the long-lived DHT event loop; later valid records still land.
+    #[tokio::test]
+    async fn hostile_registration_records_do_not_stop_the_dht_loop() {
         let communerd = Communerd::new(make_config());
-        let crypto = communerd.crypto_server();
-        let mut record: PeerRegistrationRecord =
-            serde_json::from_slice(&signed_peer_value("12D3KooWpeer", "127.0.0.1:6101"))
+        let ns = communerd.namespace();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let loop_task = tokio::spawn(Communerd::gossip_event_loop(GossipLoopConfig::new(
+            rx,
+            None,
+            Arc::clone(&communerd.probity_store),
+            communerd.crypto_server(),
+            Arc::clone(&communerd.clock),
+            None,
+            communerd.peer_pool.clone(),
+            Arc::clone(&communerd.tbid_index),
+            Arc::clone(&communerd.pending_lookups),
+            Arc::clone(&communerd.pending_family_lookups),
+            communerd.clone(),
+        )));
+
+        let attacker = libp2p::PeerId::random();
+        let victim = libp2p::PeerId::random();
+        let (victim_tbid, victim_value) = signed_peer_value(&victim, "127.0.0.1:47382");
+        let mut unsigned: PeerRegistrationRecord =
+            serde_json::from_slice(&signed_peer_value(&attacker, "127.0.0.1:47383").1)
                 .expect("decode");
-        let sig = record.signature().to_vec();
-        record.set_json_rpc("10.6.6.6:6101".to_string());
-        record.set_signature(sig);
-        let tampered = serde_json::to_vec(&record).expect("serialize");
-        assert!(discovered_registration(&tampered, crypto.as_ref(), None).is_none());
-        assert!(discovered_registration(b"not json", crypto.as_ref(), None).is_none());
+        unsigned.set_signature(Vec::new());
+        let attacker_key = registration::peer_record_key(&ns, &attacker);
+        let hostile = vec![
+            kad_record(&attacker_key, Vec::new()),
+            kad_record(&attacker_key, b"\xff\x00 not json".to_vec()),
+            kad_record(&attacker_key, vec![b'['; 64 * 1024]),
+            kad_record(
+                &attacker_key,
+                serde_json::to_vec(&unsigned).expect("encode"),
+            ),
+            // A victim's valid record replayed under the attacker's key.
+            kad_record(&attacker_key, victim_value.clone()),
+        ];
+        tx.send(NetworkEvent::RecordRetrieved {
+            key: attacker_key.clone(),
+            records: hostile,
+        })
+        .expect("loop alive");
+        // Records under a key of no recognised shape are ignored too.
+        tx.send(NetworkEvent::RecordRetrieved {
+            key: kad::RecordKey::new(&"/foretias/x/peer/garbage/v1"),
+            records: vec![kad_record(&attacker_key, victim_value.clone())],
+        })
+        .expect("loop alive");
+        let (good_tbid, good_value) = signed_peer_value(&victim, "127.0.0.1:47382");
+        let victim_key = registration::peer_record_key(&ns, &victim);
+        tx.send(NetworkEvent::RecordRetrieved {
+            key: victim_key.clone(),
+            records: vec![kad_record(&victim_key, good_value)],
+        })
+        .expect("loop alive after hostile records");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while communerd.discovered_tbids().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!loop_task.is_finished(), "DHT event loop must keep running");
+        assert_eq!(
+            communerd.discovered_tbids(),
+            vec![good_tbid],
+            "only the valid record under its own key is admitted"
+        );
+        assert_ne!(victim_tbid, good_tbid);
+        drop(tx);
+        loop_task
+            .await
+            .expect("loop exits cleanly when the swarm closes");
     }
 
     #[tokio::test]

@@ -486,15 +486,12 @@ async fn swarm_loop(
                                        tracing::warn!(?e, key = ?key.to_vec(), "DHT: GetRecord query failed");
                                    }
                                }
-                                kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })) => {
-                                    for peer_id in providers {
-                                        let addresses = vec![];
-                                        let _ = tx.send(NetworkEvent::DhtPeerDiscovered {
-                                            peer_id,
-                                            addresses,
-                                        });
-                                        tracing::info!(peer = %peer_id, "DHT: discovered peer via providers");
-                                    }
+                                kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { key, providers })) => {
+                                    tracing::debug!(count = providers.len(), "DHT: providers found");
+                                    let _ = tx.send(NetworkEvent::ProvidersFound {
+                                        key,
+                                        providers: providers.into_iter().collect(),
+                                    });
                                 }
                                  other => {
                                      tracing::trace!("unhandled libp2p event: {other:?}");

@@ -80,8 +80,12 @@ When `--known-servers` is provided:
 1. Resolve each `host:port` to a multiaddr (`/ip4/<host>/tcp/<port>` or `/dns/<host>/tcp/<port>`)
 2. Dial all known servers via `SwarmCommand::Dial`
 3. On first successful connection, bootstrap DHT
-4. Self-register: `PUT /foretias/{namespace}/peers/v1` with `{ TBID, PeerId, multiaddr, json_rpc, chronon_ns }`
-5. Discover peers: `GET /foretias/{namespace}/peers/v1` from DHT
+4. Self-register: `PUT /foretias/{namespace}/peer/{PeerId}/v1` (and `/foretias/{namespace}/tbid/{TBID}/v1`) with the
+   TBID-owner-signed `{ TBID, PeerId, multiaddr, json_rpc, chronon_ns }`, and `start_providing`
+   `/foretias/{namespace}/registry/v1` (one key per family — LOCAL_SWARM_ENABLEMENT_SPEC §5 D8; the former shared
+   `/peers/v1` key was last-writer-wins)
+5. Discover peers: `get_providers /foretias/{namespace}/registry/v1`, then `GET /foretias/{namespace}/peer/{PeerId}/v1`
+   for each provider; admit only records that validate (signed by the claimed TBID, `PeerId` matches the key)
 6. Dial discovered peers (up to `--max-discovered-peers`)
 7. Add discovered peers to PeerPool for mutual attestation
 

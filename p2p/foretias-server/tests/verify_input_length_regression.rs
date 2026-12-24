@@ -157,11 +157,11 @@ fn ship_ack_with_oversized_tbid_genesis_signature_does_not_panic() {
     );
 }
 
-/// DHT `/peers/v1` records are validated inside Communerd's long-lived
+/// DHT registration records are validated inside Communerd's long-lived
 /// `gossip_event_loop` task (`handle_record_retrieved` → `handle_peer_records`
 /// → `validate_peer_registration` → `verify_with("Ed25519")`). An empty
-/// signature takes the legacy-accept branch, but a 1..63-byte signature
-/// reached `sig[..64]`: the panic ended the whole gossip/DHT event loop.
+/// signature is rejected outright (D8), but a 1..63-byte signature reached
+/// `sig[..64]`: the panic ended the whole gossip/DHT event loop.
 #[test]
 fn dht_record_with_short_signature_does_not_panic() {
     use foretias_core::crypto_server::{self, ForetiasCurve};
