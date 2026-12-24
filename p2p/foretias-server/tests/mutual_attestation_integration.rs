@@ -142,62 +142,43 @@ async fn start_server_with_task_queue() -> (
 
 // ── tests ────────────────────────────────────────────────────────────────────
 
+/// HTTP JSON-RPC is unauthenticated, so it can never satisfy §5.4 step 1
+/// (requester TBID = connection's authenticated TBID): `stamp_my_chronon` and
+/// `stamp_my_chronon_block` are refused and nothing is queued. The accepted
+/// (libp2p-bound) case is covered by `tests/requester_binding.rs`.
 #[tokio::test]
-async fn stamp_my_chronon_queues_task() {
-    let (http_addr, _server, handle) = start_server_with_task_queue().await;
+async fn stamp_my_chronon_over_http_is_refused() {
+    let (http_addr, server, handle) = start_server_with_task_queue().await;
 
-    let resp = jsonrpc_call(
-        &http_addr,
-        "stamp_my_chronon",
-        serde_json::json!({
-            "requester_tbid": sample_tbid_hex(),
-            "chronon_number": 42,
-        }),
-    )
-    .await;
+    for (method, params) in [
+        (
+            "stamp_my_chronon",
+            serde_json::json!({"requester_tbid": sample_tbid_hex(), "chronon_number": 42}),
+        ),
+        (
+            "stamp_my_chronon_block",
+            serde_json::json!({"requester_tbid": sample_tbid_hex(), "epoch_number": 7}),
+        ),
+    ] {
+        let resp = jsonrpc_call(&http_addr, method, params).await;
+        let error = resp
+            .get("error")
+            .filter(|e| !e.is_null())
+            .unwrap_or_else(|| panic!("{method} over HTTP must be refused, got {resp}"));
+        assert_eq!(
+            error.get("code").and_then(|v| v.as_i64()),
+            Some(i64::from(
+                foretias_server::server::jsonrpc::REQUESTER_NOT_BOUND
+            )),
+            "{method}: {error}"
+        );
+    }
 
-    // Expect success: { "result": { "status": "queued" } }
-    assert!(
-        resp.get("error").is_none() || resp["error"].is_null(),
-        "stamp_my_chronon should succeed, got error: {:?}",
-        resp.get("error")
-    );
-    let result = resp.get("result").expect("response missing 'result' field");
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        result.get("status").and_then(|v| v.as_str()),
-        Some("queued"),
-        "expected {{\"status\": \"queued\"}}, got: {}",
-        result
-    );
-
-    handle.abort();
-}
-
-#[tokio::test]
-async fn stamp_my_chronon_block_queues_task() {
-    let (http_addr, _server, handle) = start_server_with_task_queue().await;
-
-    let resp = jsonrpc_call(
-        &http_addr,
-        "stamp_my_chronon_block",
-        serde_json::json!({
-            "requester_tbid": sample_tbid_hex(),
-            "epoch_number": 7,
-        }),
-    )
-    .await;
-
-    assert!(
-        resp.get("error").is_none() || resp["error"].is_null(),
-        "stamp_my_chronon_block should succeed, got error: {:?}",
-        resp.get("error")
-    );
-    let result = resp.get("result").expect("response missing 'result' field");
-    assert_eq!(
-        result.get("status").and_then(|v| v.as_str()),
-        Some("queued"),
-        "expected {{\"status\": \"queued\"}}, got: {}",
-        result
+        server.calendar().attestation_stats().attempted,
+        0,
+        "refused requests must not queue an attestation"
     );
 
     handle.abort();

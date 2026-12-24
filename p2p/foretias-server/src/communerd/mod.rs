@@ -1376,6 +1376,12 @@ impl Communerd {
         self.tbid_index.read().get(tbid_hex).cloned()
     }
 
+    /// Test hook: index `record` as if it had passed `validate_peer_registration`.
+    #[cfg(test)]
+    pub(crate) fn index_verified_registration_for_test(&self, record: PeerRegistrationRecord) {
+        self.tbid_index.write().insert(record.tbid.clone(), record);
+    }
+
     pub async fn lookup_tbid(
         &self,
         tbid_hex: &str,

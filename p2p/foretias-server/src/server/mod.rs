@@ -42,8 +42,10 @@ impl TickObserver for NoOpObserver {
 pub mod config;
 pub mod handlers;
 pub mod jsonrpc;
+pub mod request_origin;
 
 pub use config::ForetiasServerConfig;
+pub use request_origin::{RequestOrigin, RequesterBindingError};
 
 /// Maximum number of foreign TBIDs this node mirrors.
 const MAX_MIRRORED_TBIDS: usize = 64;
@@ -419,6 +421,7 @@ impl TimeFamilyServer {
 impl CommunerdRpcHandler for TimeFamilyServer {
     async fn handle(
         &self,
+        peer: libp2p::PeerId,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, TransportError> {
@@ -431,7 +434,7 @@ impl CommunerdRpcHandler for TimeFamilyServer {
         jsonrpc_request_envelope.insert("params".into(), params);
         let req_val = serde_json::Value::Object(jsonrpc_request_envelope);
 
-        match process_request_from_value(self, req_val).await {
+        match process_request_from_value(self, req_val, RequestOrigin::Libp2pPeer(peer)).await {
             Ok(resp) => {
                 Ok(serde_json::to_value(&resp)
                     .map_err(|e| TransportError::Decode(e.to_string()))?)
@@ -448,7 +451,7 @@ async fn jsonrpc_handler(
     State(server): State<Arc<TimeFamilyServer>>,
     Json(req): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
-    let resp = process_request_from_value(&server, req)
+    let resp = process_request_from_value(&server, req, RequestOrigin::Http)
         .await
         .unwrap_or_else(|e| {
             jsonrpc::JsonRpcResponse::error(None, jsonrpc::INTERNAL_ERROR, e.to_string())
@@ -520,7 +523,7 @@ async fn handle_connection(
             break;
         }
 
-        let response = match process_request(&server, &line).await {
+        let response = match process_request(&server, &line, RequestOrigin::NoisePtp).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!("request processing error: {}", e);
@@ -588,9 +591,13 @@ async fn write_length_prefixed(
 /// Async because handlers that consult Communerd must `.await` it: every caller
 /// (Noise TCP per-connection runtime, libp2p inbound, axum) already runs inside a
 /// tokio runtime, where `Handle::current().block_on(..)` panics.
+///
+/// `origin` is what the transport authenticated about the sender; handlers that
+/// act on behalf of a claimed TBID check it (`RequestOrigin::bind_requester`).
 pub(crate) async fn process_request_from_value(
     server: &TimeFamilyServer,
     req: serde_json::Value,
+    origin: RequestOrigin,
 ) -> Result<JsonRpcResponse, NodeError> {
     let jsonrpc = req
         .get("jsonrpc")
@@ -645,8 +652,10 @@ pub(crate) async fn process_request_from_value(
         "mirror_health_check" => Ok(handlers::handle_mirror_health_check(server, params)),
         "storage_proof_request" => Ok(handlers::handle_storage_proof_request(server, params)),
         "storage_proof_verify" => Ok(handlers::handle_storage_proof_verify(server, params)),
-        "stamp_my_chronon" => Ok(handlers::handle_stamp_my_chronon(server, params)),
-        "stamp_my_chronon_block" => Ok(handlers::handle_stamp_my_chronon_block(server, params)),
+        "stamp_my_chronon" => Ok(handlers::handle_stamp_my_chronon(server, params, &origin)),
+        "stamp_my_chronon_block" => Ok(handlers::handle_stamp_my_chronon_block(
+            server, params, &origin,
+        )),
         "get_chronon" => Ok(handlers::handle_get_chronon(server, params)),
         "get_chronon_chain" => Ok(handlers::handle_get_chronon_chain(server, params)),
         _ => Ok(jsonrpc::JsonRpcResponse::error(
@@ -660,10 +669,11 @@ pub(crate) async fn process_request_from_value(
 async fn process_request(
     server: &TimeFamilyServer,
     line: &str,
+    origin: RequestOrigin,
 ) -> Result<JsonRpcResponse, NodeError> {
     let req: serde_json::Value =
         serde_json::from_str(line).map_err(|e| NodeError::Internal(format!("JSON parse: {e}")))?;
-    process_request_from_value(server, req).await
+    process_request_from_value(server, req, origin).await
 }
 
 #[cfg(test)]

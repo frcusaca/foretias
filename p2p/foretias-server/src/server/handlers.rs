@@ -1,7 +1,7 @@
 use serde_json::Value;
 
 use super::jsonrpc::{self, JsonRpcResponse};
-use super::TimeFamilyServer;
+use super::{RequestOrigin, TimeFamilyServer};
 use crate::metrics::MetricField;
 use foretias_core::error::NodeError;
 use foretias_core::foretias::clean_auth::{
@@ -1614,50 +1614,66 @@ pub fn handle_mirror_health_check(server: &TimeFamilyServer, params: Value) -> J
 
 // ── Chronon attestation handlers ───────────────────────────────────────────
 
-/// `stamp_my_chronon` — enqueue a chronon-level mutual attestation with a
-/// specific TBID. The requester provides its TBID hex and the chronon number.
-/// The handler enqueues `DoChrononAttestation` to Calendar's task queue and
-/// returns immediately with `{ "status": "queued" }`.
-pub fn handle_stamp_my_chronon(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse {
-    let id = params.get("id").cloned();
+/// A rejected requester-scoped request: JSON-RPC error code and message.
+type RequestRejection = (i32, String);
 
-    let requester_tbid = match params.get("requester_tbid").and_then(|v| v.as_str()) {
-        Some(h) if !h.is_empty() => h.to_string(),
-        _ => {
-            return resp_error(
-                server,
-                id,
-                jsonrpc::INVALID_PARAMS,
-                "missing or empty 'requester_tbid' (hex string)".into(),
-            )
-        }
+/// Parse `requester_tbid` and bind it to the request's authenticated origin.
+///
+/// `COMBINED_GROUP4_SPEC.md` §5.4 step 1: the claimed requester must be the
+/// connection's authenticated TBID, otherwise any caller could make this family
+/// attest (and spend chronons on) an arbitrary identity. Only libp2p carries a
+/// TBID-bound identity; see [`RequestOrigin::bind_requester`].
+fn bound_requester_tbid(
+    server: &TimeFamilyServer,
+    params: &Value,
+    origin: &RequestOrigin,
+) -> Result<Tbid, RequestRejection> {
+    let invalid = |msg: &str| (jsonrpc::INVALID_PARAMS, msg.to_string());
+    let hex_str = match params.get("requester_tbid").and_then(Value::as_str) {
+        Some(h) if !h.is_empty() => h,
+        _ => return Err(invalid("missing or empty 'requester_tbid' (hex string)")),
     };
-
-    if hex::decode(&requester_tbid).is_err() {
-        return resp_error(
-            server,
-            id,
-            jsonrpc::INVALID_PARAMS,
-            "invalid hex in 'requester_tbid'".into(),
-        );
+    if hex::decode(hex_str).is_err() {
+        return Err(invalid("invalid hex in 'requester_tbid'"));
     }
+    let requester =
+        Tbid::from_hex(hex_str).map_err(|_| invalid("'requester_tbid' is not a 96-byte TBID"))?;
+    if let Err(e) = origin.bind_requester(&requester, server.communerd().map(|com| com.as_ref())) {
+        tracing::warn!(
+            component = "server",
+            transport = origin.transport_name(),
+            requester = %requester.to_hex(),
+            reason = %e,
+            "requester-scoped request rejected: requester_tbid not bound to connection"
+        );
+        return Err((jsonrpc::REQUESTER_NOT_BOUND, e.to_string()));
+    }
+    Ok(requester)
+}
 
-    let _chronon_number = match params.get("chronon_number").and_then(|v| v.as_u64()) {
-        Some(n) => n,
-        None => {
-            return resp_error(
-                server,
-                id,
-                jsonrpc::INVALID_PARAMS,
-                "missing or invalid 'chronon_number' (u64)".into(),
-            )
-        }
-    };
+/// Validate a requester-scoped request: the required `u64` parameter `name`
+/// (value unused today) and a bound `requester_tbid`.
+fn requester_scoped_request(
+    server: &TimeFamilyServer,
+    params: &Value,
+    origin: &RequestOrigin,
+    name: &str,
+) -> Result<Tbid, RequestRejection> {
+    if params.get(name).and_then(Value::as_u64).is_none() {
+        return Err((
+            jsonrpc::INVALID_PARAMS,
+            format!("missing or invalid '{name}' (u64)"),
+        ));
+    }
+    bound_requester_tbid(server, params, origin)
+}
 
-    let task = crate::calendar::CalendarTask::DoChrononAttestation {
-        target_tbid: requester_tbid,
-    };
-
+/// Enqueue a requester-scoped attestation task; `{ "status": "queued" }` on success.
+fn enqueue_attestation(
+    server: &TimeFamilyServer,
+    id: Option<Value>,
+    task: crate::calendar::CalendarTask,
+) -> JsonRpcResponse {
     match server.calendar().enqueue_task(task) {
         Ok(()) => resp_success(server, id, serde_json::json!({"status": "queued"})),
         Err(_) => resp_error(
@@ -1669,59 +1685,44 @@ pub fn handle_stamp_my_chronon(server: &TimeFamilyServer, params: Value) -> Json
     }
 }
 
-/// `stamp_my_chronon_block` — enqueue an epoch-level mutual attestation with a
-/// specific TBID. The requester provides its TBID hex and the epoch number.
-/// The handler enqueues `DoEpochAttestation` to Calendar's task queue and
-/// returns immediately with `{ "status": "queued" }`.
-pub fn handle_stamp_my_chronon_block(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse {
+/// `stamp_my_chronon` — enqueue a chronon-level mutual attestation with the
+/// requester. The requester provides its TBID hex and the chronon number; the
+/// TBID must be bound to the authenticated connection (§5.4 step 1, see
+/// [`bound_requester_tbid`]). The handler enqueues `DoChrononAttestation` to
+/// Calendar's task queue and returns immediately with `{ "status": "queued" }`.
+pub fn handle_stamp_my_chronon(
+    server: &TimeFamilyServer,
+    params: Value,
+    origin: &RequestOrigin,
+) -> JsonRpcResponse {
     let id = params.get("id").cloned();
-
-    let requester_tbid = match params.get("requester_tbid").and_then(|v| v.as_str()) {
-        Some(h) if !h.is_empty() => h.to_string(),
-        _ => {
-            return resp_error(
-                server,
-                id,
-                jsonrpc::INVALID_PARAMS,
-                "missing or empty 'requester_tbid' (hex string)".into(),
-            )
-        }
+    let requester = match requester_scoped_request(server, &params, origin, "chronon_number") {
+        Ok(t) => t,
+        Err((code, message)) => return resp_error(server, id, code, message),
     };
-
-    if hex::decode(&requester_tbid).is_err() {
-        return resp_error(
-            server,
-            id,
-            jsonrpc::INVALID_PARAMS,
-            "invalid hex in 'requester_tbid'".into(),
-        );
-    }
-
-    let _epoch_number = match params.get("epoch_number").and_then(|v| v.as_u64()) {
-        Some(n) => n,
-        None => {
-            return resp_error(
-                server,
-                id,
-                jsonrpc::INVALID_PARAMS,
-                "missing or invalid 'epoch_number' (u64)".into(),
-            )
-        }
+    let task = crate::calendar::CalendarTask::DoChrononAttestation {
+        target_tbid: requester.to_hex(),
     };
+    enqueue_attestation(server, id, task)
+}
 
+/// `stamp_my_chronon_block` — enqueue an epoch-level mutual attestation with
+/// the requester. Same requester binding as [`handle_stamp_my_chronon`]; the
+/// handler enqueues `DoEpochAttestation` and returns `{ "status": "queued" }`.
+pub fn handle_stamp_my_chronon_block(
+    server: &TimeFamilyServer,
+    params: Value,
+    origin: &RequestOrigin,
+) -> JsonRpcResponse {
+    let id = params.get("id").cloned();
+    let requester = match requester_scoped_request(server, &params, origin, "epoch_number") {
+        Ok(t) => t,
+        Err((code, message)) => return resp_error(server, id, code, message),
+    };
     let task = crate::calendar::CalendarTask::DoEpochAttestation {
-        target_tbid: requester_tbid,
+        target_tbid: requester.to_hex(),
     };
-
-    match server.calendar().enqueue_task(task) {
-        Ok(()) => resp_success(server, id, serde_json::json!({"status": "queued"})),
-        Err(_) => resp_error(
-            server,
-            id,
-            jsonrpc::INTERNAL_ERROR,
-            "task queue not started or closed".into(),
-        ),
-    }
+    enqueue_attestation(server, id, task)
 }
 
 // ── Storage proof handlers ─────────────────────────────────────────────────
@@ -2834,11 +2835,48 @@ mod tests {
 
     // ── stamp_my_chronon / stamp_my_chronon_block tests ──────────────────
 
+    /// A server with Communerd whose TBID index binds `sample_tbid_hex()` to a
+    /// fresh libp2p PeerId (as a verified DHT registration would). Returns the
+    /// server and the origin of that legitimately bound peer.
+    fn server_with_bound_requester() -> (TimeFamilyServer, RequestOrigin) {
+        let server =
+            make_server().with_communerd(foretias_core::config::CommunerdConfig::default());
+        let peer = libp2p::PeerId::random();
+        server
+            .communerd()
+            .expect("communerd attached")
+            .index_verified_registration_for_test(crate::communerd::PeerRegistrationRecord::new(
+                peer.to_string(),
+                sample_tbid_hex(),
+                "/ip4/127.0.0.1/tcp/1".into(),
+                "127.0.0.1:2".into(),
+                1_000_000_000,
+                0,
+                Vec::new(),
+            ));
+        (server, RequestOrigin::Libp2pPeer(peer))
+    }
+
+    fn chronon_params() -> Value {
+        serde_json::json!({"requester_tbid": sample_tbid_hex(), "chronon_number": 42})
+    }
+
+    fn block_params() -> Value {
+        serde_json::json!({"requester_tbid": sample_tbid_hex(), "epoch_number": 3})
+    }
+
+    /// Give queued tasks time to reach a worker, then report how many
+    /// `DoChrononAttestation` runs finished.
+    async fn attestation_runs_after_settle(server: &TimeFamilyServer) -> u64 {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        server.calendar().attestation_stats().attempted
+    }
+
     #[test]
     fn handle_stamp_my_chronon_missing_requester_tbid_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"chronon_number": 1});
-        let resp = handle_stamp_my_chronon(&server, params);
+        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http);
         let err = resp.error.expect("missing requester_tbid must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -2847,7 +2885,7 @@ mod tests {
     fn handle_stamp_my_chronon_invalid_hex_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"requester_tbid": "zzzz", "chronon_number": 1});
-        let resp = handle_stamp_my_chronon(&server, params);
+        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http);
         let err = resp.error.expect("invalid hex must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -2855,30 +2893,111 @@ mod tests {
     #[test]
     fn handle_stamp_my_chronon_missing_chronon_number_returns_error() {
         let server = make_server();
-        let params = serde_json::json!({"requester_tbid": "abcd"});
-        let resp = handle_stamp_my_chronon(&server, params);
+        let params = serde_json::json!({"requester_tbid": sample_tbid_hex()});
+        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http);
         let err = resp.error.expect("missing chronon_number must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
 
     #[test]
-    fn handle_stamp_my_chronon_queue_not_started_returns_error() {
+    fn handle_stamp_my_chronon_non_tbid_hex_returns_error() {
         let server = make_server();
-        let params = serde_json::json!({
-            "requester_tbid": sample_tbid_hex(),
-            "chronon_number": 42,
-        });
-        let resp = handle_stamp_my_chronon(&server, params);
+        let params = serde_json::json!({"requester_tbid": "abcd", "chronon_number": 1});
+        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http);
+        let err = resp.error.expect("a 2-byte requester_tbid is not a TBID");
+        assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
+    }
+
+    #[test]
+    fn handle_stamp_my_chronon_queue_not_started_returns_error() {
+        let (server, origin) = server_with_bound_requester();
+        let resp = handle_stamp_my_chronon(&server, chronon_params(), &origin);
         let err = resp.error.expect("queue not started must error");
         assert_eq!(err.code, jsonrpc::INTERNAL_ERROR);
         assert!(err.message.contains("task queue not started"));
+    }
+
+    /// §5.4 step 1: a libp2p peer claiming another family's TBID is refused and
+    /// nothing is queued or attested.
+    #[tokio::test]
+    async fn stamp_my_chronon_rejects_requester_tbid_of_another_peer() {
+        let (server, _owner) = server_with_bound_requester();
+        server.calendar().start_task_queue();
+        let impostor = RequestOrigin::Libp2pPeer(libp2p::PeerId::random());
+        let resp = handle_stamp_my_chronon(&server, chronon_params(), &impostor);
+        let err = resp.error.expect("impostor must be rejected");
+        assert_eq!(err.code, jsonrpc::REQUESTER_NOT_BOUND);
+        assert!(
+            err.message.contains("different libp2p peer"),
+            "{}",
+            err.message
+        );
+        assert_eq!(
+            attestation_runs_after_settle(&server).await,
+            0,
+            "nothing may be attested"
+        );
+    }
+
+    #[tokio::test]
+    async fn stamp_my_chronon_rejects_unregistered_requester_tbid() {
+        let (server, origin) = server_with_bound_requester();
+        server.calendar().start_task_queue();
+        let params = serde_json::json!({"requester_tbid": "cd".repeat(96), "chronon_number": 1});
+        let resp = handle_stamp_my_chronon(&server, params, &origin);
+        let err = resp.error.expect("unregistered requester must be rejected");
+        assert_eq!(err.code, jsonrpc::REQUESTER_NOT_BOUND);
+        assert!(
+            err.message.contains("no verified DHT registration"),
+            "{}",
+            err.message
+        );
+        assert_eq!(attestation_runs_after_settle(&server).await, 0);
+    }
+
+    /// PtP Noise and HTTP carry no TBID-bound identity, so they can never
+    /// satisfy §5.4 step 1 — even for a TBID that is registered.
+    #[tokio::test]
+    async fn stamp_my_chronon_rejects_transports_without_authenticated_tbid() {
+        let (server, _owner) = server_with_bound_requester();
+        server.calendar().start_task_queue();
+        for origin in [RequestOrigin::NoisePtp, RequestOrigin::Http] {
+            let resp = handle_stamp_my_chronon(&server, chronon_params(), &origin);
+            let err = resp
+                .error
+                .expect("unauthenticated transport must be rejected");
+            assert_eq!(err.code, jsonrpc::REQUESTER_NOT_BOUND);
+            assert!(
+                err.message.contains("no authenticated TBID"),
+                "{}",
+                err.message
+            );
+        }
+        assert_eq!(attestation_runs_after_settle(&server).await, 0);
+    }
+
+    /// The legitimate case: the requester's own registered PeerId is queued and
+    /// the attestation task runs (it then fails here only because this server
+    /// has no network wiring — the run proves the task was enqueued).
+    #[tokio::test]
+    async fn stamp_my_chronon_queues_attestation_for_bound_requester() {
+        let (server, origin) = server_with_bound_requester();
+        server.calendar().start_task_queue();
+        let resp = handle_stamp_my_chronon(&server, chronon_params(), &origin);
+        assert!(
+            resp.error.is_none(),
+            "bound requester must be accepted: {:?}",
+            resp.error
+        );
+        assert_eq!(resp.result.expect("result")["status"], "queued");
+        assert_eq!(attestation_runs_after_settle(&server).await, 1);
     }
 
     #[test]
     fn handle_stamp_my_chronon_block_missing_requester_tbid_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"epoch_number": 3});
-        let resp = handle_stamp_my_chronon_block(&server, params);
+        let resp = handle_stamp_my_chronon_block(&server, params, &RequestOrigin::Http);
         let err = resp.error.expect("missing requester_tbid must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -2887,7 +3006,7 @@ mod tests {
     fn handle_stamp_my_chronon_block_invalid_hex_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"requester_tbid": "zzzz", "epoch_number": 3});
-        let resp = handle_stamp_my_chronon_block(&server, params);
+        let resp = handle_stamp_my_chronon_block(&server, params, &RequestOrigin::Http);
         let err = resp.error.expect("invalid hex must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -2895,23 +3014,47 @@ mod tests {
     #[test]
     fn handle_stamp_my_chronon_block_missing_epoch_number_returns_error() {
         let server = make_server();
-        let params = serde_json::json!({"requester_tbid": "abcd"});
-        let resp = handle_stamp_my_chronon_block(&server, params);
+        let params = serde_json::json!({"requester_tbid": sample_tbid_hex()});
+        let resp = handle_stamp_my_chronon_block(&server, params, &RequestOrigin::Http);
         let err = resp.error.expect("missing epoch_number must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
 
     #[test]
     fn handle_stamp_my_chronon_block_queue_not_started_returns_error() {
-        let server = make_server();
-        let params = serde_json::json!({
-            "requester_tbid": sample_tbid_hex(),
-            "epoch_number": 3,
-        });
-        let resp = handle_stamp_my_chronon_block(&server, params);
+        let (server, origin) = server_with_bound_requester();
+        let resp = handle_stamp_my_chronon_block(&server, block_params(), &origin);
         let err = resp.error.expect("queue not started must error");
         assert_eq!(err.code, jsonrpc::INTERNAL_ERROR);
         assert!(err.message.contains("task queue not started"));
+    }
+
+    #[tokio::test]
+    async fn stamp_my_chronon_block_rejects_unbound_requesters() {
+        let (server, _owner) = server_with_bound_requester();
+        server.calendar().start_task_queue();
+        for origin in [
+            RequestOrigin::Libp2pPeer(libp2p::PeerId::random()),
+            RequestOrigin::NoisePtp,
+            RequestOrigin::Http,
+        ] {
+            let resp = handle_stamp_my_chronon_block(&server, block_params(), &origin);
+            let err = resp.error.expect("unbound requester must be rejected");
+            assert_eq!(err.code, jsonrpc::REQUESTER_NOT_BOUND, "{origin:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn stamp_my_chronon_block_queues_for_bound_requester() {
+        let (server, origin) = server_with_bound_requester();
+        server.calendar().start_task_queue();
+        let resp = handle_stamp_my_chronon_block(&server, block_params(), &origin);
+        assert!(
+            resp.error.is_none(),
+            "bound requester must be accepted: {:?}",
+            resp.error
+        );
+        assert_eq!(resp.result.expect("result")["status"], "queued");
     }
 
     // ── get_chronon tests ───────────────────────────────────────────────────

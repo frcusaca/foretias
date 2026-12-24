@@ -102,7 +102,7 @@ async fn status_via_libp2p_inbound_handler_with_communerd_answers() {
     let server = TimeFamilyServer::new("127.0.0.1:0", 1_000_000_000)
         .expect("server")
         .with_communerd(CommunerdConfig::default());
-    let resp = CommunerdRpcHandler::handle(&server, "status", json!({}))
+    let resp = CommunerdRpcHandler::handle(&server, libp2p::PeerId::random(), "status", json!({}))
         .await
         .expect("libp2p inbound status must answer");
     assert!(

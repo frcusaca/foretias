@@ -42,6 +42,9 @@ pub const METHOD_NOT_FOUND: i32 = -32601;
 pub const INVALID_PARAMS: i32 = -32602;
 pub const INTERNAL_ERROR: i32 = -32603;
 pub const DORMANT_ERROR: i32 = -32001;
+/// A requester-scoped request whose claimed TBID is not bound to the
+/// authenticated connection (`COMBINED_GROUP4_SPEC.md` §5.4 step 1).
+pub const REQUESTER_NOT_BOUND: i32 = -32002;
 
 impl JsonRpcResponse {
     pub fn success(id: Option<Value>, result: Value) -> Self {

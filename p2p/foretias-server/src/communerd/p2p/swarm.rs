@@ -25,8 +25,11 @@ use tokio::sync::mpsc;
 
 #[async_trait]
 pub trait CommunerdRpcHandler: Send + Sync {
+    /// Handle one inbound request from `peer`, whose PeerId libp2p-noise
+    /// authenticated on this connection.
     async fn handle(
         &self,
+        peer: PeerId,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, TransportError>;
@@ -520,7 +523,7 @@ async fn swarm_loop(
                                                   let tx = inbound_res_tx.clone();
                                                   pending_inbound.insert(request_id, (channel, peer));
                                                   tokio::spawn(async move {
-                                                          let bytes = match h.handle(&method, params).await {
+                                                          let bytes = match h.handle(peer, &method, params).await {
                                                           Ok(result) => match serde_json::to_vec(&result) {
                                                               Ok(b) => b,
                                                               Err(e) => {
