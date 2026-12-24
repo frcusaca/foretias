@@ -164,6 +164,30 @@ static int _nh_decrypt_recv_key(const ForetiasNoiseState *st, uint8_t rk[32]) {
 }
 
 
+/* ── X25519 static key derivation from the Ed25519 seed ──
+ * x25519_seed = HKDF-SHA256(salt = "Noise_XX_static_key_ed25519", IKM = seed,
+ *                           info = "", L = 32)            (RFC 5869)
+ * i.e. PRK = HMAC-SHA256(key = salt, seed); OKM = HMAC-SHA256(PRK, 0x01).
+ * libsodium's crypto_auth_hmacsha256 always reads a 32-byte key. HMAC
+ * zero-pads keys shorter than its block, so the salt zero-padded to 32 bytes
+ * is exactly the 27-byte RFC 5869 salt. (The literal used to be passed
+ * directly: 28 bytes, so libsodium read 4 bytes past it.) */
+static const uint8_t NOISE_STATIC_KEY_SALT[crypto_auth_hmacsha256_KEYBYTES] =
+    "Noise_XX_static_key_ed25519";
+_Static_assert(sizeof("Noise_XX_static_key_ed25519") <= crypto_auth_hmacsha256_KEYBYTES,
+               "salt must fit the zero-padded 32-byte HMAC key");
+
+/* ── Pinned remote static ──
+ * A caller-supplied their_static_pub is stored in state->remote_static at
+ * init (non-zero); without a pin the field stays all-zero until the peer's
+ * static arrives. When the peer's static is received, a pinned value must
+ * match it exactly (constant-time) or the handshake fails. Returns 0 if
+ * there is no pin or it matches, -1 on mismatch. */
+static int _nh_check_pin(const ForetiasNoiseState *st, const uint8_t received[_NH_D]) {
+    if (sodium_is_zero(st->remote_static, _NH_D)) return 0;
+    return sodium_memcmp(st->remote_static, received, _NH_D) == 0 ? 0 : -1;
+}
+
 ForetiasResult foretias_noise_init_ed25519(
     ForetiasNoiseState*      state,
     const ForetiasPrivKey32* my_static_priv,
@@ -175,10 +199,9 @@ ForetiasResult foretias_noise_init_ed25519(
 
     memset(state, 0, sizeof(*state));
 
-    const char *salt = "Noise_XX_static_key_ed25519";
     uint8_t prk[32];
     (void)crypto_auth_hmacsha256(prk, my_static_priv->bytes, 32,
-                                  (const uint8_t *)salt);
+                                  NOISE_STATIC_KEY_SALT);
 
     uint8_t seed[32];
     { uint8_t i = 0x01;
@@ -203,8 +226,15 @@ ForetiasResult foretias_noise_init_ed25519(
     sodium_memzero(prk, 32);
     sodium_memzero(epub, 32);
 
-    if (their_static_pub)
+    if (their_static_pub) {
+        /* All-zero remote_static means "no pin" (see _nh_check_pin), and it
+         * is not a valid X25519 public key, so it cannot be a pin. */
+        if (sodium_is_zero(their_static_pub->bytes, 32)) {
+            sodium_memzero(state, sizeof(*state));
+            return FORETIAS_ERR_BAD_KEY;
+        }
         memcpy(state->remote_static, their_static_pub->bytes, 32);
+    }
 
     const char *proto = "Noise_XX_25519_ChaChaPoly_SHA256";
     size_t proto_len = strlen(proto);
@@ -249,9 +279,8 @@ ForetiasResult foretias_noise_init_with_handle(
     ForetiasResult rc = foretias_privkey_ed25519_get_seed(priv_handle, ed_seed);
     if (rc != FORETIAS_OK) return rc;
 
-    const char *salt = "Noise_XX_static_key_ed25519";
     uint8_t prk[32];
-    (void)crypto_auth_hmacsha256(prk, ed_seed, 32, (const uint8_t *)salt);
+    (void)crypto_auth_hmacsha256(prk, ed_seed, 32, NOISE_STATIC_KEY_SALT);
 
     uint8_t x25519_seed[32];
     { uint8_t i = 0x01;
@@ -279,8 +308,15 @@ ForetiasResult foretias_noise_init_with_handle(
     sodium_memzero(ed_seed, 32);
     sodium_memzero(epub, 32);
 
-    if (their_static_pub)
+    if (their_static_pub) {
+        /* All-zero remote_static means "no pin" (see _nh_check_pin), and it
+         * is not a valid X25519 public key, so it cannot be a pin. */
+        if (sodium_is_zero(their_static_pub->bytes, 32)) {
+            sodium_memzero(state, sizeof(*state));
+            return FORETIAS_ERR_BAD_KEY;
+        }
         memcpy(state->remote_static, their_static_pub->bytes, 32);
+    }
 
     const char *proto = "Noise_XX_25519_ChaChaPoly_SHA256";
     size_t proto_len = strlen(proto);
@@ -400,6 +436,12 @@ ForetiasResult foretias_noise_step(
                                  input + off, ct_l, s, &s_l) != 0)
                     return FORETIAS_ERR_BAD_SIG;
                 if (s_l != _NH_D) return FORETIAS_ERR_BAD_INPUT;
+                if (_nh_check_pin(state, s) != 0) {
+                    sodium_memzero(s, _NH_D);
+                    sodium_memzero(ck, sizeof ck);
+                    sodium_memzero(k, sizeof k);
+                    return FORETIAS_ERR_BAD_KEY;
+                }
                 memcpy(state->remote_static, s, _NH_D);
                 sodium_memzero(s, _NH_D);
             }
@@ -619,6 +661,12 @@ ForetiasResult foretias_noise_step(
                                  input, ct_l, s, &s_l) != 0)
                     return FORETIAS_ERR_BAD_SIG;
                 if (s_l != _NH_D) return FORETIAS_ERR_BAD_INPUT;
+                if (_nh_check_pin(state, s) != 0) {
+                    sodium_memzero(s, _NH_D);
+                    sodium_memzero(ck, sizeof ck);
+                    sodium_memzero(k, sizeof k);
+                    return FORETIAS_ERR_BAD_KEY;
+                }
                 memcpy(state->remote_static, s, _NH_D);
                 sodium_memzero(s, _NH_D);
             }

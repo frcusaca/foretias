@@ -302,14 +302,20 @@ typedef struct ForetiasPrivKey ForetiasPrivKey;
 ForetiasResult foretias_noise_init_ed25519(
     ForetiasNoiseState*      state,
     const ForetiasPrivKey32* my_static_priv,
-    const ForetiasPubKey32*  their_static_pub,  /* NULL for responder */
+    const ForetiasPubKey32*  their_static_pub,  /* NULL = no pin; else the peer's
+                                                   X25519 static must equal it
+                                                   (BAD_KEY on mismatch or if
+                                                   all-zero) */
     bool                    is_initiator
 );
 
 ForetiasResult foretias_noise_init_with_handle(
     ForetiasNoiseState*      state,
     const ForetiasPrivKey*   priv_handle,
-    const ForetiasPubKey32*  their_static_pub,  /* NULL for responder */
+    const ForetiasPubKey32*  their_static_pub,  /* NULL = no pin; else the peer's
+                                                   X25519 static must equal it
+                                                   (BAD_KEY on mismatch or if
+                                                   all-zero) */
     bool                    is_initiator
 );
 
