@@ -1,8 +1,10 @@
 # PURE_RUST_MIGRATION_SPEC.md
 
+> **SUPERSEDED (2026-12-24).** The human abandoned the pure-Rust goal ("no rewrite; evolve foretias in place"; C implementations are acceptable behind our own crypto trait). This document is kept as reference: its §3 inventory and §3.6 findings are reused by `specs/CNSA2_PQC_MIGRATION_SPEC.md` §18, which supersedes it. The paired plan is canceled.
+
 **Major:** Pure Rust Migration
 **Paired plan:** `specs/PURE_RUST_MIGRATION_PLAN.md`
-**Status:** DRAFT. This is a living document. Specification is still open and has not been approved.
+**Status:** SUPERSEDED by `CNSA2_PQC_MIGRATION_SPEC.md` (2026-12-24).
 **Created:** 2026-12-15, from alpha `74e0912`, on branch `pure-rust-plan`.
 **Human request (2026-12-15):** "After deduplications, I'd like to further simplify by ditching C++ code,
 and turn foretias into a pure rust project. Let's start a document planning this and add to it as we
