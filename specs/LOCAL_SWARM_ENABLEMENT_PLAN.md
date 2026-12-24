@@ -53,7 +53,8 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
       (2026-12-15 16:18)
   - [x] Detected: cross-node verify / TBID-routed verify-with-proof blocked by the Take 3 slice gate (genesis → NotYetImplemented [R8]; mid-chain first record → ChainBreak) and by discovery [A]; end-to-end `valid: true` awaits the slice-anchoring decision (spec §5 D1)
       (2026-12-15 16:18)
-  - [ ] `toppoli_l3_stamp` passes when the stamp fails — make it assert the stamp result
+  - [x] `toppoli_l3_stamp` passes when the stamp fails — make it assert the stamp result
+        (2026-12-24 12:12)
 
 ## Stream C — Attestation wiring (owner files: `calendar/task_queue.rs`, `calendar/mod.rs`, `server/mod.rs`)
 - [x] Create worktree `git worktree add -b swarm-c-attest /yolo/foretias/.claude/worktrees/swarm-c-attest_7316 swarm-enablement`
@@ -85,23 +86,68 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
       (2026-12-15 15:55)
 
 ## Stream E — Genesis verification + stamp/tick correspondence (owner files: core-engine `foretias/clean_auth.rs` genesis path, `foretias/tick.rs` genesis blob helpers, `chronomatter/mod.rs` read-only unless R9 requires)
-- [ ] Create worktree `git worktree add -b swarm-e-genesis /yolo/foretias/.claude/worktrees/swarm-e-genesis_7316 swarm-enablement`
-- [ ] R8: KAT-style failing tests first; restore genesis verification for `tb_version >= 1`; report/fix `tb_version == 0` binding
-- [ ] R9: determine stamp/tick semantics; fix attestation fetch to use the producing record
-- [ ] Verify work committed to `swarm-e-genesis`; merge into `swarm-enablement`
+- [x] Create worktree `git worktree add -b swarm-e-genesis /yolo/foretias/.claude/worktrees/swarm-e-genesis_7316 swarm-enablement`
+      (2026-12-24 12:12)
+- [x] R8: KAT-style failing tests first; restore genesis verification for `tb_version >= 1`; report/fix `tb_version == 0` binding
+      (2026-12-24 12:12)
+- [x] R9: determine stamp/tick semantics; fix attestation fetch to use the producing record
+      (2026-12-24 12:12)
+- [x] Verify work committed to `swarm-e-genesis`; merge into `swarm-enablement`
+      (2026-12-24 12:12)
 
 ## Stream F — Follow-ups found while merging A–D (owner: coordinator assigns)
-- [ ] `inspect-attestations` (main.rs): verify each attestation's signature against `attester_tick_record().public_key` + TBID match, not the local tick key/JSON (Stream A finding; field from Stream C now merged)
-- [ ] `foretias status`: expose discovered TBIDs (read-only) and switch `swarm_cli.rs` stage (a) from log scraping to it
-- [ ] `toppoli_l3_stamp` must assert the stamp result (passes on failure today — Stream B finding)
-- [ ] C's attestation path: `task_queue.rs` `get_calendar_slice(u64::MAX, 1)` → line method sending `latest: true` (Stream B finding)
-- [ ] Dormant mode: no TBID signing key → can never DHT-register (WARN every round); `--persist-path` file-vs-dir confusion; dormant shutdown likely saves nothing; dormant prints a fresh TBID/TBN (Streams A, D findings)
+- [x] `inspect-attestations` (main.rs): verify each attestation's signature against `attester_tick_record().public_key` + TBID match, not the local tick key/JSON (Stream A finding; field from Stream C now merged)
+      (2026-12-24 12:12)
+- [x] `foretias status`: expose discovered TBIDs (read-only) and switch `swarm_cli.rs` stage (a) from log scraping to it
+      (2026-12-24 12:12)
+- [x] `toppoli_l3_stamp` must assert the stamp result (passes on failure today — Stream B finding)
+      (2026-12-24 12:12)
+- [x] C's attestation path: `task_queue.rs` `get_calendar_slice(u64::MAX, 1)` → line method sending `latest: true` (Stream B finding)
+      (2026-12-24 12:12)
+- [x] Dormant mode: no TBID signing key → can never DHT-register (WARN every round); `--persist-path` file-vs-dir confusion; dormant shutdown likely saves nothing; dormant prints a fresh TBID/TBN (Streams A, D findings)
+      (2026-12-24 12:12)
 - [ ] Un-ignore acceptance stages (b)/(c) and `scheduled_attestation_records_external_attestation` once D1 is decided and implemented
+  - [x] Acceptance stages (b)/(c) carry only the multi-process `swarm:` ignore (no longer blocked); pass in swarm_cli runs
+        (2026-12-24 12:12)
+  - [ ] `scheduled_attestation_records_external_attestation` stays ignored: the in-process harness never DHT-registers (production attestation covered by swarm_cli stage (c))
+
+## Stream G — D1 slice anchoring (spec §5 D1, option (a) human-approved)
+- [x] D1 decided: option (a) interim fetch-from-genesis with per-TBID cached authenticated checkpoints
+      (2026-12-24 12:12)
+- [x] `chain_walk.rs` (core-engine) + `chain_anchor.rs` (Communerd); client `verify-with-proof` walks from genesis
+      (2026-12-24 12:12)
+- [x] Verify work committed to `swarm-g-anchoring`; merge into `swarm-enablement` (a3a8cd5)
+      (2026-12-24 12:12)
+
+## Stream H — D8 per-family DHT registration (spec §5 D8, human-approved "fix now"), D7 SAFETY.md signer
+- [x] D8 decided: provider records + per-peer value keys; shared `/peers/v1` key retired
+      (2026-12-24 12:12)
+- [x] D7: SAFETY.md key table names Chronomatter (TBID owner) as the DHT registration signer
+      (2026-12-24 12:12)
+- [x] Verify work committed to `swarm-h-dht`; merge into `swarm-enablement` (0b6f926)
+      (2026-12-24 12:12)
 
 ## Finalize
+- [x] Merge `security-fixes` (Noise bugs 3a pinned remote static + constant-time compare, 3b well-defined static key derivation; human-authorized) into `swarm-enablement` (2dada3a); ctest passes incl. `test_pqc_bounds.c`
+      (2026-12-24 12:12)
+- [x] Security fix: `stamp_my_chronon` / `stamp_my_chronon_block` requester binding (COMBINED_GROUP4_SPEC §5.4 step 1) (138e33f)
+      (2026-12-24 12:12)
+  - [x] Detected (use-case review): any caller on any transport could make a family attest an arbitrary TBID
+        (2026-12-24 12:12)
+  - [x] libp2p: requester TBID must have a verified, TBID-owner-signed DHT registration naming the authenticated PeerId; PtP Noise and HTTP carry no TBID-bound identity and are refused (`REQUESTER_NOT_BOUND`, -32002)
+        (2026-12-24 12:12)
+  - [ ] Human: confirm that a TBID-owner-signed registration (D7) counts as the "application-level binding proof" SAFETY.md requires before a DHT claim is trusted (otherwise refuse on libp2p too)
+  - [ ] `handle_channel_bind_challenge` / `handle_authenticated_ping` still call `TimeFamilyServer::sign_tbid_message` (not on the stamp_my_chronon path) — route through Chronomatter's signer
 - [ ] On `swarm-enablement`: `cargo fmt --check`, `cargo clippy --workspace --all-targets` (0 warnings),
       `cargo test --workspace`, Toppoli `--include-ignored`, `swarm_cli` `--include-ignored` all pass
-- [ ] Scripted `start_local_peers.py --peers 10` run: peers discovered, cross-verify true, attestations > 0
+  - [x] fmt clean; clippy 0 warnings; `cargo test --workspace` passes except the two snapshot tests (pending human approval)
+        (2026-12-24 12:12)
+  - [ ] Toppoli 16/17: `toppoli_l3_stamp` is the known-blocked test (no TBID routing in Toppoli)
+  - [ ] `swarm_cli` 5/5 in 3 of 6 runs; every failure was a P2P listen-port bind collision with a kernel ephemeral port (finalize port block 47400–47599 lies inside 32768–60999); re-run on the default 6100/16100 block
+  - [ ] Human approves the regenerated `trust_boundary` and `crypto_callsite_snapshot` snapshots
+- [x] Scripted `start_local_peers.py --peers 10` run: peers discovered, cross-verify true, attestations > 0
+      (2026-12-24 12:12)
+  - [ ] Observed in that run (`--attest-every 1`, 1 s chronon): `tick_count` reached ~2 500 per peer in ~70 s and each calendar held ~1 100–1 250 attestations, i.e. chronons advance ~35/s, not 1/s — attestation stamps consume chronons and appear to re-trigger scheduling. Decide whether `every_n_chronons` should count only clock ticks
 - [ ] Update `specs/INDEX.md` (correct Stream 4d status; register this Major)
 - [ ] Verify all work is complete in `/yolo/foretias/.claude/worktrees/LOCAL_SWARM_ENABLEMENT_PLAN_7316` and committed to `swarm-enablement`
 - [ ] Merge `swarm-enablement` to alpha
