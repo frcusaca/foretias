@@ -4,6 +4,7 @@
 //! is shared in communal communion between families, AND he's a nerd about communications.
 
 pub mod capabilities;
+mod chain_anchor;
 mod communerdette;
 pub mod dht_peer_source;
 pub mod json_rpc_transport;
@@ -375,6 +376,8 @@ pub struct Communerd {
     pending_family_lookups: PendingFamilyLookupMap,
     calendar: Arc<parking_lot::RwLock<Option<Arc<Calendar>>>>,
     communerdettes: Arc<DashMap<Tbid, Arc<communerdette::Communerdette>>>,
+    /// D1: authenticated chain checkpoints per remote TBID (bounded, LRU).
+    chain_anchors: Arc<chain_anchor::ChainAnchorCache>,
     /// Family Cache: TBID → CleanFullyAuthenticated<FamilyRecord>.
     /// Indexed by every member TBID for fast reverse lookup.
     family_cache: Arc<DashMap<String, Arc<CleanFullyAuthenticated<FamilyRecord>>>>,
@@ -416,6 +419,7 @@ impl Clone for Communerd {
             pending_family_lookups: Arc::clone(&self.pending_family_lookups),
             calendar: Arc::clone(&self.calendar),
             communerdettes: Arc::clone(&self.communerdettes),
+            chain_anchors: Arc::clone(&self.chain_anchors),
             family_cache: Arc::clone(&self.family_cache),
             peer_change_cb: Arc::clone(&self.peer_change_cb),
             registration_task: Arc::clone(&self.registration_task),
@@ -471,6 +475,7 @@ impl Communerd {
             pending_family_lookups: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             calendar: Arc::new(parking_lot::RwLock::new(None)),
             communerdettes: Arc::new(DashMap::new()),
+            chain_anchors: Arc::new(chain_anchor::ChainAnchorCache::default()),
             family_cache: Arc::new(DashMap::new()),
             peer_change_cb: Arc::new(parking_lot::Mutex::new(None)),
             registration_task: Arc::new(OnceLock::new()),
@@ -1809,6 +1814,10 @@ impl communerdette::CommunerdetteHost for Communerd {
             len = signed_bytes.len(),
             "communerd: probity report published (stub)"
         );
+    }
+
+    fn host_chain_anchors(&self) -> Option<Arc<chain_anchor::ChainAnchorCache>> {
+        Some(Arc::clone(&self.chain_anchors))
     }
 }
 

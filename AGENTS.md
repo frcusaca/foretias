@@ -758,7 +758,7 @@ All chunk-handling preserves the type-enforced trust boundary — no raw `Chrono
 
 ### Known Limitations
 
-- Genesis verification for `tb_version 1` is restored (LOCAL_SWARM_ENABLEMENT R8): the inbound gate checks the TBID dual-key signature over `tbid ‖ 1 ‖ public_key` and the Ed25519 auto-attestation, and rejects unsigned `tb_version 0` genesis records. `tests/mirror_integration.rs::source_dumps_history_to_mirror` runs un-ignored. A slice that does not start at genesis still has no anchor (open protocol decision).
+- Genesis verification for `tb_version 1` is restored (LOCAL_SWARM_ENABLEMENT R8): the inbound gate checks the TBID dual-key signature over `tbid ‖ 1 ‖ public_key` and the Ed25519 auto-attestation, and rejects unsigned `tb_version 0` genesis records. `tests/mirror_integration.rs::source_dumps_history_to_mirror` runs un-ignored. `CommunerdetteLine` fetches of a mid-chain record are anchored by walking the chain from genesis or from a cached authenticated checkpoint (LOCAL_SWARM_ENABLEMENT D1, `communerd/chain_anchor.rs`).
 - `DUMP_CHUNK_SIZE` is currently 1 (the spec target is 64 records or 1 MB). Raised once the verifier ships and chunk-size sweeps are measured.
 
 ### Spec References

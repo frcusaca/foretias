@@ -300,11 +300,10 @@ impl foretias_server::calendar::AttestationTargets for StaticTargets {
 /// 2. `get_chronon(u64::MAX)` ("latest") is not honored by
 ///    `handle_get_calendar_slice` (it filters `>= start`, so the slice is
 ///    empty).
-/// 3. Take 3 gate: `gate_chronon_records` verifies the first record of a
-///    slice with `prev = None`, which only accepts a genesis. Genesis
-///    verification itself is restored (R8, Stream E); a lone mid-chain
-///    record (step 2's "latest", `execute_stamp`'s tick fetch for k > 1)
-///    still has no anchor — mid-chain anchoring is an open protocol decision.
+/// 3. (Resolved, D1 Stream G.) A lone mid-chain record (step 2's "latest",
+///    `execute_stamp`'s tick fetch for k > 1) is now anchored: Communerdette
+///    walks the chain from genesis or from a cached authenticated checkpoint
+///    (`communerd/chain_anchor.rs`).
 /// 4. (Resolved, R9 Stream E.) A stamp at chronon k produces record k and is
 ///    signed by k's key; the recording path now fetches exactly k. A racing
 ///    stamp and daemon tick could drop a record (Calendar append rejects
@@ -312,7 +311,7 @@ impl foretias_server::calendar::AttestationTargets for StaticTargets {
 /// 5. `inspect-attestations` re-verifies each attestation against the
 ///    serialized local tick, not against what was actually stamped.
 #[tokio::test]
-#[ignore = "blocked: TBID routing needs DHT registration (R2), and the Take 3 gate has no anchor for a lone mid-chain chronon (open protocol decision)"]
+#[ignore = "blocked: this in-process harness never DHT-registers, so TBID routing finds no owner (\"TBID … not found in DHT\"); D1 anchoring is resolved — production attestation is covered by swarm_cli stage (c)"]
 async fn scheduled_attestation_records_external_attestation() {
     use foretias_server::server::TimeFamilyServer;
 
