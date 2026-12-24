@@ -183,5 +183,20 @@ last-writer-wins redesign (record as a finding if observed), bindings.
 - **D8 — Shared `/foretias/{ns}/peers/v1` key is last-writer-wins (Stream A):** discovery is incomplete (3 peers: not
   full mesh within 60 s; 10 peers: each found 1–6 of 9). Mitigated (lookup before publish); redesign (per-peer keys or
   provider records) needs a decision.
+  - **D8 resolution (Stream H, 2026-12-24; human-approved "fix now").** No two families write the same record key.
+    Each registered family `start_providing`s the provider key `/foretias/{ns}/registry/v1` and PUTs its signed
+    record under `/foretias/{ns}/peer/{peer_id}/v1` (plus the existing `/foretias/{ns}/tbid/{tbid}/v1`); the shared
+    `/peers/v1` key is no longer written or read. Discovery = `get_providers(registry)` → `get_record` each provider's
+    per-peer key → `registration::accept_peer_record` (4 KiB cap, strict decode, unchanged signature validation by
+    the claimed TBID's owner over `canonical_payload()`, record `peer_id` must equal the key's PeerId so a replayed
+    record of another family is rejected) → admit. Registration is confirmed by a PUT of the node's own per-peer
+    key. Value and provider records expire after 5 min (`REGISTRATION_TTL`) and are refreshed with the 60 s D9
+    re-publish (kad provider republication also 60 s); `max_providers_per_key` raised 20 → 64 (libp2p silently drops
+    providers beyond the cap). Legacy unsigned records are now **rejected** (legacy-compat window closed) and a TBID
+    must parse as a 96-byte TBID. Result: `swarm_cli` stage (a) asserts full mesh; `start_local_peers.py --peers 10`
+    reached 9/9 for every family in 5/5 runs within 2.6–17.2 s of launch (25 peers: 24/24 within 23 s).
+    Why provider records + per-peer keys rather than alternatives: a provider record carries no payload in
+    libp2p-kad 0.48 (libp2p 0.56), so it alone cannot carry the signed binding; keying the value record by PeerId
+    lets a provider hit be resolved without knowing the TBID in advance.
 - **D9 — Kademlia forced to server mode; registration retries never stop (capped 30 s backoff, re-publish 60 s,
   lookup 15 s) (Stream A).**

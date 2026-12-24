@@ -1,7 +1,8 @@
 //! g3-d regression: DHT `PeerRegistrationRecord` signing and verification.
 //!
 //! Tests cover four cases (per COMBINED_GROUP3_SPEC.md §2.2 Tests):
-//! 1. A record with no signature (legacy peer) is accepted with a warn log.
+//! 1. A record with no signature (legacy peer) is rejected (D8 closed the
+//!    legacy-compat window).
 //! 2. A record with a valid signature is accepted.
 //! 3. A record tampered after signing is rejected.
 //! 4. A record signed by one key but claiming a different TBID is rejected.
@@ -40,10 +41,10 @@ fn ed25519_pub_of(crypto: &dyn foretias_core::crypto_server::CryptoServer) -> [u
 }
 
 #[test]
-fn legacy_record_without_signature_accepted_with_warn() {
-    // Spec: a record with empty `signature` is the pre-signing format. Until
-    // the legacy compatibility window closes, validate_peer_registration must
-    // accept it (and log at debug).
+fn legacy_record_without_signature_rejected() {
+    // D8 (LOCAL_SWARM_ENABLEMENT_SPEC §5): the transitional legacy-compat
+    // window is closed. An unsigned record proves nothing about who published
+    // it, so validate_peer_registration must reject it.
     let crypto =
         crypto_server::new_software(ForetiasCurve::Ed25519).expect("libsodium must be available");
     let pubkey = ed25519_pub_of(&*crypto);
@@ -52,8 +53,8 @@ fn legacy_record_without_signature_accepted_with_warn() {
 
     let result = validate_peer_registration(&record, &*crypto);
     match result {
-        Ok(true) => {}
-        other => panic!("legacy record without signature must be accepted, got {other:?}"),
+        Ok(false) => {}
+        other => panic!("legacy record without signature must be rejected, got {other:?}"),
     }
 }
 

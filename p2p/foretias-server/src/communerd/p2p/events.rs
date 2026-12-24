@@ -25,6 +25,11 @@ pub enum NetworkEvent {
         addresses: Vec<Multiaddr>,
     },
     DhtBootstrapComplete,
+    /// One GET_PROVIDERS step found `providers` for `key` (may repeat per query).
+    ProvidersFound {
+        key: kad::RecordKey,
+        providers: Vec<PeerId>,
+    },
     GossipMessage {
         data: Vec<u8>,
         source: PeerId,

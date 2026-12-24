@@ -16,6 +16,8 @@ use libp2p::{
 use std::iter;
 use std::sync::Arc;
 
+use crate::communerd::registration::{MAX_PROVIDERS_PER_KEY, REFRESH_INTERVAL, REGISTRATION_TTL};
+
 #[derive(NetworkBehaviour)]
 pub struct ForetiasBehaviour {
     pub(super) identify: identify::Behaviour,
@@ -43,8 +45,19 @@ impl ForetiasBehaviour {
                 .expect("valid protocol string");
         let mut kad_cfg = kad::Config::new(kad_protocol);
         kad_cfg.set_query_timeout(std::time::Duration::from_secs(30));
+        // D8: registry provider records age out like registration records do;
+        // the registration loop re-provides every refresh, and kad's own
+        // republication matches it so other provided keys do not lapse.
+        kad_cfg.set_provider_record_ttl(Some(REGISTRATION_TTL));
+        kad_cfg.set_provider_publication_interval(Some(REFRESH_INTERVAL));
 
-        let store = kad::store::MemoryStore::new(local_peer_id);
+        let store = kad::store::MemoryStore::with_config(
+            local_peer_id,
+            kad::store::MemoryStoreConfig {
+                max_providers_per_key: MAX_PROVIDERS_PER_KEY,
+                ..Default::default()
+            },
+        );
 
         let gossip_cfg = gossipsub::ConfigBuilder::default()
             .heartbeat_interval(std::time::Duration::from_secs(10))

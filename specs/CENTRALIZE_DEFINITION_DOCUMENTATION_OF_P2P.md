@@ -85,10 +85,14 @@ by exact key. Last-write-wins semantics.
 
 | Name | Key pattern | Value type | Writer | Reader |
 |------|-------------|------------|--------|--------|
-| `PEERS_KEY` | `/foretias/{ns}/peers/v1` | `PeerRegistrationRecord` (JSON) | Every node on startup; refreshed every 60 s | Every node on bootstrap to seed the peer pool |
+| ~~`PEERS_KEY`~~ | ~~`/foretias/{ns}/peers/v1`~~ | — | Retired (LOCAL_SWARM_ENABLEMENT_SPEC §5 D8: shared key was last-writer-wins) | — |
+| `PEER_KEY` | `/foretias/{ns}/peer/{peer_id}/v1` | Signed `PeerRegistrationRecord` (JSON), expires 5 min | The node with that PeerId; refreshed every 60 s | Every node, for each provider of `REGISTRY_KEY` |
 | `TBID_KEY` | `/foretias/{ns}/tbid/{tbid_hex}/v1` | `PeerRegistrationRecord` (JSON) | The node that owns this TBID | Any node doing TBID lookup or cross-node verify |
 
 ### Provider Records (Kademlia start_providing / get_providers)
+
+`REGISTRY_KEY` = `/foretias/{ns}/registry/v1`: every registered node provides it (provider TTL 5 min, re-provided
+every 60 s); discovery resolves each provider through its `PEER_KEY` (D8).
 
 These are Kademlia provider advertisements: many nodes may independently
 register as providers of the same key. A query returns a set of peer IDs, not a
@@ -109,7 +113,7 @@ to actually issue an RPC. Resolution proceeds in priority order:
 
 1. **Peer pool hit.** Check `DhtPeerSource` / `PeerPool` for a cached
    `PeerAddr` matching the peer ID. This is the common case for nodes that have
-   been active and registered at `/foretias/{ns}/peers/v1`.
+   been active and registered (`REGISTRY_KEY` provider + `PEER_KEY` record).
 
 2. **TBID value record.** If the provider is the owner of the TBID being
    queried (i.e., querying `CAL_FOR_TBID_KEY` and the provider's peer ID matches
