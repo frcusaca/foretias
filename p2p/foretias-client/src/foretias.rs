@@ -17,6 +17,8 @@ use foretias_core::clock::Clock;
 use foretias_core::crypto_server::{self, CryptoServer, ForetiasCurve};
 use foretias_core::error::{CryptoError, NodeError};
 use foretias_core::foretias::callbacks::TickObserver;
+use foretias_core::foretias::chain_walk::{walk_to, ChainWalk, WalkFailure};
+use foretias_core::foretias::clean_auth::CleanAuthenticated;
 use foretias_core::foretias::tick::{CalendarLookup, ChrononRecord, ForetisRecord};
 use foretias_core::foretias::types::Tbid;
 
@@ -453,6 +455,15 @@ impl Foretias {
         }
     }
 
+    /// Verify a stamp against calendar evidence this client authenticates itself.
+    ///
+    /// The stamp's chronon record is fetched by walking the stamp TBID's chain
+    /// from its genesis (whose signature the TBID made), verifying every link —
+    /// the answering server is not trusted for anything but delivery.
+    ///
+    /// # Errors
+    /// `ForetiasError::ProofUnavailable` when the fetched chain does not
+    /// authenticate up to the stamp's chronon; transport errors as they occur.
     pub async fn verify_with_proof(
         &self,
         content: &[u8],
@@ -461,13 +472,17 @@ impl Foretias {
         signature_algorithm: &str,
     ) -> Result<VerificationReport, ForetiasError> {
         let chronon_number = *foretis.chronon_number();
-        let records = self
-            .calendar_slice_of(Some(foretis.tbid()), chronon_number, 2)
-            .await?;
-        let fetched_cal = FetchedCalendar::for_stamp(foretis, &records)?;
-
+        let tbid = *foretis.tbid();
         let crypto =
             crypto_server::new_software(ForetiasCurve::Ed25519).map_err(ForetiasError::from)?;
+        let record = authenticated_chronon(&*crypto, foretis, |first, count| {
+            self.calendar_slice_of(Some(&tbid), first, count)
+        })
+        .await?
+        .into_inner();
+        let records = vec![record];
+        let fetched_cal = FetchedCalendar::for_stamp(foretis, &records)?;
+
         let verified = foretias_core::foretias::tick::verify(
             &*crypto,
             foretis,
@@ -701,6 +716,47 @@ impl Foretias {
         let now_ns = foretias_core::clock::SystemClock.now_ns().unwrap_or(0);
         format!("UE+{now_ns}ns")
     }
+}
+
+/// Records requested per page while walking a stamp's chain from genesis.
+const PROOF_WALK_PAGE: u64 = 1000;
+
+/// Authenticate `foretis`'s chronon record by walking its TBID's chain from genesis.
+///
+/// `fetch(first, n)` returns up to `n` records of the stamp's TBID with chronon
+/// ≥ `first` (the `get_calendar_slice` contract).
+///
+/// # Errors
+/// `ForetiasError::ProofUnavailable` when the records do not form an
+/// authenticated chain from genesis to the stamp's chronon; fetch errors as-is.
+async fn authenticated_chronon<F, Fut>(
+    crypto: &dyn CryptoServer,
+    foretis: &ForetisRecord,
+    fetch: F,
+) -> Result<CleanAuthenticated<ChrononRecord>, ForetiasError>
+where
+    F: FnMut(u64, u64) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<ChrononRecord>, ForetiasError>>,
+{
+    let chronon_number = *foretis.chronon_number();
+    let mut walk = ChainWalk::from_genesis(*foretis.tbid());
+    walk_to(
+        &mut walk,
+        crypto,
+        chronon_number,
+        PROOF_WALK_PAGE,
+        fetch,
+        |_| Ok(()),
+    )
+    .await
+    .map_err(|e| match e {
+        WalkFailure::Fetch(fetch_error) => fetch_error,
+        chain => ForetiasError::ProofUnavailable(format!(
+            "calendar of TBID {} does not authenticate from genesis to chronon \
+                 {chronon_number}: {chain}",
+            foretis.tbid().to_hex()
+        )),
+    })
 }
 
 struct FetchedCalendar {
@@ -1095,5 +1151,124 @@ mod tests {
         assert!(!outcome.valid());
         assert_eq!(outcome.method(), "cross_node");
         assert_eq!(outcome.note(), Some("why"));
+    }
+
+    type Stamp = (ForetisRecord, Vec<u8>, String);
+
+    /// A standalone client with `stamps` stamps; returns it, its stamps, and its calendar.
+    fn chain_with_stamps(
+        rt: &tokio::runtime::Runtime,
+        stamps: usize,
+    ) -> (Foretias, Vec<Stamp>, Vec<ChrononRecord>) {
+        let client = Foretias::new("vwp-chain".into(), None).unwrap();
+        let made = rt.block_on(async {
+            let mut made = Vec::new();
+            for i in 0..stamps {
+                let content = format!("stamp {i}");
+                made.push(
+                    client
+                        .stamp(content.as_bytes(), "echo".into())
+                        .await
+                        .unwrap(),
+                );
+            }
+            made
+        });
+        let calendar = rt.block_on(client.calendar_slice(1, 1000)).unwrap();
+        (client, made, calendar)
+    }
+
+    /// `get_calendar_slice` semantics over `records`.
+    fn serve(
+        records: Vec<ChrononRecord>,
+    ) -> impl FnMut(u64, u64) -> std::future::Ready<Result<Vec<ChrononRecord>, ForetiasError>> {
+        move |first, n| {
+            std::future::ready(Ok(records
+                .iter()
+                .filter(|r| *r.chronon_number() >= first)
+                .take(n as usize)
+                .cloned()
+                .collect()))
+        }
+    }
+
+    #[test]
+    fn proof_record_is_anchored_at_genesis_for_a_mid_chain_stamp() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_, stamps, calendar) = chain_with_stamps(&rt, 6);
+        let (foretis, _, _) = &stamps[4];
+        assert!(*foretis.chronon_number() > 1);
+        let crypto = crypto_server::new_software(ForetiasCurve::Ed25519).unwrap();
+        let record = rt
+            .block_on(authenticated_chronon(&*crypto, foretis, serve(calendar)))
+            .expect("honest chain authenticates from genesis");
+        assert_eq!(record.inner().chronon_number(), foretis.chronon_number());
+    }
+
+    #[test]
+    fn proof_rejects_a_chain_that_does_not_start_at_genesis() {
+        // A server-supplied slice starting at the stamp's chronon carries the
+        // right `tbid` field but no authentication: not enough any more.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_, stamps, calendar) = chain_with_stamps(&rt, 6);
+        let (foretis, _, _) = &stamps[4];
+        let from_stamp: Vec<ChrononRecord> = calendar
+            .into_iter()
+            .filter(|r| r.chronon_number() >= foretis.chronon_number())
+            .collect();
+        let crypto = crypto_server::new_software(ForetiasCurve::Ed25519).unwrap();
+        let result = rt.block_on(authenticated_chronon(&*crypto, foretis, serve(from_stamp)));
+        assert!(
+            matches!(result, Err(ForetiasError::ProofUnavailable(_))),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn proof_rejects_a_tampered_middle_record() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_, stamps, mut calendar) = chain_with_stamps(&rt, 6);
+        let (foretis, _, _) = &stamps[5];
+        let mut value = serde_json::to_value(&calendar[2]).unwrap();
+        value["aa_nonce"] = serde_json::to_value(calendar[0].aa_nonce()).unwrap();
+        calendar[2] = serde_json::from_value(value).unwrap();
+        let crypto = crypto_server::new_software(ForetiasCurve::Ed25519).unwrap();
+        let result = rt.block_on(authenticated_chronon(&*crypto, foretis, serve(calendar)));
+        assert!(
+            matches!(result, Err(ForetiasError::ProofUnavailable(_))),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn proof_rejects_a_truncated_chain() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_, stamps, calendar) = chain_with_stamps(&rt, 6);
+        let (foretis, _, _) = &stamps[5];
+        let crypto = crypto_server::new_software(ForetiasCurve::Ed25519).unwrap();
+        let result = rt.block_on(authenticated_chronon(
+            &*crypto,
+            foretis,
+            serve(calendar[..3].to_vec()),
+        ));
+        assert!(
+            matches!(result, Err(ForetiasError::ProofUnavailable(_))),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn proof_fetch_failure_is_reported_as_such() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_, stamps, _) = chain_with_stamps(&rt, 2);
+        let (foretis, _, _) = &stamps[1];
+        let crypto = crypto_server::new_software(ForetiasCurve::Ed25519).unwrap();
+        let result = rt.block_on(authenticated_chronon(&*crypto, foretis, |_, _| {
+            std::future::ready(Err(ForetiasError::Network("down".into())))
+        }));
+        assert!(
+            matches!(result, Err(ForetiasError::Network(_))),
+            "got {result:?}"
+        );
     }
 }

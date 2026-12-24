@@ -141,6 +141,28 @@ last-writer-wins redesign (record as a finding if observed), bindings.
   verify/attestation returning explicit errors. Relaxing the idx==0 rule or `from_trusted` on remote data is NOT an
   option. Client-side `verify-with-proof` has the same anchoring question (it checks `records[0].tbid`, a
   server-supplied field — not authentication).
+
+  **D1 resolution (human-approved option (a); Stream G, 2026-12-24).** Interim fetch-from-genesis with a per-TBID
+  cached authenticated head, behind an anchoring interface; no new wire protocol.
+  - core-engine `foretias/chain_walk.rs`: sans-I/O `ChainWalk` + `walk_forward` / `walk_to`. A walk starts at genesis
+    (`verify(crypto, None)`, the R8 gate) or at a record an earlier walk authenticated, and admits each fetched record
+    only through `verify(crypto, Some(head))`. The idx==0 genesis rule is unchanged and nothing uses `from_trusted`.
+    `ChrononDigest` = SHA-256 over the signed fields (excludes `external_attestations`, appended after signing).
+  - foretias-server `communerd/chain_anchor.rs`: `ChainAnchor` (today only `GenesisWalk`; a signed-checkpoint scheme
+    becomes another variant) and `ChainAnchorCache`, owned by Communerd and reached by Communerdette through
+    `CommunerdetteHost::host_chain_anchors`. Per TBID it keeps ≤16 checkpoints (every 1024th chronon passed and each
+    walk's final head; lowest evicted), for ≤256 TBIDs (LRU). A fetch starts from the nearest checkpoint *strictly
+    before* the target — a checkpoint is never handed out, only used as a walk's `prev` — or from genesis; pages are
+    1000 records (server limit 10 000); the whole walk is bounded by the call timeout (15 s). A fetched record whose
+    digest differs from a checkpoint of the same chronon (or a `latest` reply that differs from the walked record) is
+    `CommunerdetteError::Equivocation`, logged at ERROR; the cache is left unchanged. A walk *from* a checkpoint can
+    only detect a fork as a broken link (`CleanAuth`), which also fails closed.
+  - `get_chronon` (now exact-chronon), `get_calendar_slice`, `get_latest_chronon` and `stamp` (its producing-record
+    fetch) all go through the anchor; attestation and cross-node verify use these line methods.
+  - Client `verify-with-proof` walks the stamp TBID's chain from genesis with the same core-engine walker
+    (`ForetiasError::ProofUnavailable` on any chain failure); the server-supplied `tbid` field is no longer trusted.
+  - Walking from genesis remains supported and tested (fresh cache, evicted TBID, target below every checkpoint).
+  - Cost: see the Stream G report (`chain_walk::tests::measure_first_contact_walk_cost`).
 - **D2 — Attestation peer selection (Stream C):** round-robin over sorted verified-DHT-registered TBIDs, excluding self.
 - **D3 — Attestation evidence placement (Stream C):** initiator stores the remote's verified stamp on its own latest
   tick ≤ its own stamp; remote tick fetched as `remote_chronon - 1` (heuristic, to be replaced by R9).

@@ -487,7 +487,7 @@ fn swarm_peers_discover_each_other() {
 // ── Stage (b): cross-peer verification ───────────────────────────────────────
 
 #[test]
-#[ignore = "swarm: multi-process ~60s; awaiting stream B (cross-peer verify)"]
+#[ignore = "swarm: multi-process ~60s"]
 fn swarm_stamp_on_a_verifies_on_b_and_c() {
     let mut swarm = Swarm::start("verify", 1, PEERS);
     let found = swarm.wait_discovery(DISCOVERY_TIMEOUT);
@@ -520,7 +520,7 @@ fn swarm_stamp_on_a_verifies_on_b_and_c() {
 // ── Stage (c): mutual attestation ────────────────────────────────────────────
 
 #[test]
-#[ignore = "swarm: multi-process ~60s; awaiting stream C (attestation wiring)"]
+#[ignore = "swarm: multi-process ~60s"]
 fn swarm_calendars_record_external_attestations() {
     const CHRONONS: u64 = 10;
     let mut swarm = Swarm::start("attest", 2, PEERS);
@@ -596,7 +596,7 @@ fn swarm_sigterm_persists_calendar() {
 }
 
 #[test]
-#[ignore = "swarm: multi-process ~60s; awaiting stream B (cross-peer verify)"]
+#[ignore = "swarm: multi-process ~60s"]
 fn swarm_survivors_verify_after_peer_loss() {
     let mut swarm = Swarm::start("survivors", 4, PEERS);
     let found = swarm.wait_discovery(DISCOVERY_TIMEOUT);
