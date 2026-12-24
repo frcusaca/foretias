@@ -1070,10 +1070,11 @@ Layer 3: 12 (OK 1, PART 5, WIRE 2, SPEC 2, STUB 1, NONE 1).
 - **Q10.** Planet/interplanetary grades: which external anchors are acceptable for GoS-5 (other
   foretias regions only, or also RFC 3161 TSAs / public ledgers)? Is per-body epoch consensus the
   intended model for GoS-6?
-- **Q11.** How long must foretias1 (Ed25519) stamps stay verifiable after foretias2/CNSA, and by
-  what (legacy read-only verifier, re-anchoring service)?
+- **Q11.** How long must today's (Ed25519, tb_version 1) stamps stay verifiable after the CNSA 2.0
+  migration, and by what (legacy read-only verifier, re-anchoring service)?
 - **Q12.** Embedded scale: should a "family of components" be a FamilyRecord variant with fixed
   membership, and should firmware-class components use LMS/XMSS (CNSA-allowed for firmware) instead
   of ML-DSA-87?
-- **Q13.** Should these use cases live in foretias1 specs only, or be carried into the foretias2
-  rewrite as its acceptance scenarios (most gaps above are cheaper to close there)?
+- **Q13.** *Resolved 2026-12-18 by the human: no foretias2 rewrite — foretias evolves in place. These
+  use cases are foretias' own acceptance scenarios; gaps are closed here, many of them through the
+  CNSA 2.0 PQC Migration Major.*

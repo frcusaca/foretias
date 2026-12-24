@@ -6,8 +6,8 @@
 Answers to the spec's open questions (§10.2 Q1–Q13) decide several tasks; tasks that depend on an
 answer name the question.
 **Dependencies:** Local Swarm Enablement decision D1 (slice anchoring) and D8 (DHT key);
-the parallel Major "CNSA 2.0 PQC Migration" (batching, ML-DSA-87, checkpoints); the foretias2
-rewrite decision (Q13: many gaps are cheaper to close in foretias2 than in foretias1).
+the parallel Major "CNSA 2.0 PQC Migration" (batching, ML-DSA-87, checkpoints). (Q13 resolved:
+no foretias2 rewrite; gaps are closed in foretias.)
 **Worktree note:** the organization slot policy (`/etc/claude-code/CLAUDE.md`) requires worktrees
 under `/yolo/foretias/.claude/worktrees/<name>`; it overrides the `${HOME}/tmp/foretias-worktrees/`
 path in AGENTS.md. Implementation phases below use
@@ -25,7 +25,7 @@ path in AGENTS.md. Implementation phases below use
       (2026-12-24 11:18)
 - [ ] Human review of the spec; record answers to Q1–Q13 in the spec (resolve or keep as `(@agent …)` threads)
 - [ ] Revise the spec after review (GoS ladder shape Q1/Q2, witness policy Q3, τ Q4)
-- [ ] Plan: re-cut the phases below after review and after the foretias2 decision (Q13); mark tasks that move to foretias2 with "[-] don't do this" here and a pointer to the foretias2 plan
+- [ ] Plan: re-cut the phases below after review; mark tasks absorbed by the CNSA 2.0 PQC Migration Major with "[-] don't do this" here and a pointer to that plan
 - [ ] Register this Major in `specs/INDEX.md` (human or a later INDEX-refresh task; not done in this draft by request)
 - [ ] Verify all spec work is committed to `usecases-docs`; merge `usecases-docs` to alpha
 
