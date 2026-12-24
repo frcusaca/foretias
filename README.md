@@ -186,6 +186,14 @@ The compiler refuses any code path that consumes untrusted inbound data as if it
 - **v0.2** — P2P mutual attestation between statically configured peers
 - **v0.3** — DHT peer discovery via Kademlia with private namespace
 
+## Use Cases and Grades of Service
+
+What people and applications use Foretias for, what one time family exposes, and what the P2P
+network adds, graded by how much independent evidence stands behind a stamp (GoS-0 issuer-asserted
+up to GoS-4 epoch-anchored, with planet-wide and interplanetary grades reserved). Each use case is
+marked with its real status in code. See
+[`specs/FORETIAS_USE_CASES_SPEC.md`](specs/FORETIAS_USE_CASES_SPEC.md) (draft, under review).
+
 ## Development
 
 ### Build
