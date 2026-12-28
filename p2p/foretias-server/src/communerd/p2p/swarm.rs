@@ -150,6 +150,24 @@ pub enum SwarmCommand {
     },
 }
 
+/// Describe a failed `listen_on` with the address and the OS error.
+///
+/// libp2p's `TransportError::Other` displays as an empty string — the OS error
+/// is only reachable as the error's source — so formatting it with `{e}` gave
+/// operators `failed to start libp2p swarm: internal error: ` and nothing else.
+fn listen_error(
+    addr: &libp2p::Multiaddr,
+    err: &libp2p::TransportError<std::io::Error>,
+) -> NodeError {
+    let cause = match err {
+        libp2p::TransportError::MultiaddrNotSupported(unsupported) => {
+            format!("multiaddr not supported by the TCP transport: {unsupported}")
+        }
+        libp2p::TransportError::Other(io) => io.to_string(),
+    };
+    NodeError::Internal(format!("libp2p cannot listen on {addr}: {cause}"))
+}
+
 /// Build and spawn a libp2p swarm.
 pub async fn build_and_spawn_swarm(
     listen: Option<libp2p::Multiaddr>,
@@ -185,8 +203,8 @@ pub async fn build_and_spawn_swarm(
 
     if let Some(listen_addr) = listen {
         swarm
-            .listen_on(listen_addr)
-            .map_err(|e| NodeError::Internal(format!("{e}")))?;
+            .listen_on(listen_addr.clone())
+            .map_err(|e| listen_error(&listen_addr, &e))?;
     }
 
     // Subscribe to probity topic
@@ -637,5 +655,24 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), init.events.recv()).await;
         assert!(!init.local_peer_id.to_string().is_empty());
         init.task.abort();
+    }
+
+    /// Stream I regression: a failed libp2p bind used to surface as
+    /// `internal error: ` (libp2p's `TransportError::Other` displays as an
+    /// empty string). The error must name the address and the OS error.
+    #[tokio::test]
+    async fn listen_bind_failure_names_address_and_os_error() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe port");
+        let port = occupied.local_addr().expect("probe addr").port();
+        let listen: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+        let Err(err) = build_and_spawn_swarm(Some(listen), vec![], "mainnet", None, None).await
+        else {
+            panic!("listening on an occupied port must fail");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("/ip4/127.0.0.1/tcp/{port}")), "{msg}");
+        // std prints every OS error as "<description> (os error N)".
+        assert!(msg.contains("os error"), "OS error missing: {msg}");
+        assert!(!msg.trim_end().ends_with(':'), "empty cause: {msg}");
     }
 }
