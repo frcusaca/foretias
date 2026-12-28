@@ -882,6 +882,13 @@ one, or reorder them without producing a second, conflicting close signature for
 which is equivocation and is detectable by any two holders of the two closes (input to collision detection,
 `FORETIAS_2_P2P_7`).
 
+> **Chronon semantics (cross-reference).** The meaning of "chronon" that this batching implements (smallest unit of
+> time of a time being; all stamps of a chronon committed by that chronon's pen; `leaf_index` as the optional
+> per-chronon sequence number) is defined normatively in `specs/CHRONON_SYNCHRONICITY_SPEC.md` Part I (§3), which
+> also recommends landing those semantics earlier in the v1 format ("B1", §8) and proposes two v2 amendments:
+> the chronon descriptor in `GenesisStatementV2` and a `descriptor_hash` field in `ChrononRecordV2` (§5.4, Q4).
+> Its Part II (synchronicity rounds L2–L4) depends on this section's committed stamp set.
+
 ### 14.2 Stamp leaf and tree
 
 ```

@@ -880,7 +880,7 @@ All messages are signed by the sender's Calendar TBID (v2: ML-DSA-87, label `for
 
 Primitive choices follow CNSA 2.0 as adopted by `CNSA2_PQC_MIGRATION_SPEC.md` §5: ML-KEM-1024 for the per-round
 secret, HKDF-SHA-384 for derivation, HMAC-SHA-384 for tags, SHA-384 for commitments and digests. KMAC is not used
-(not in that Major's suite). A store-and-forward deployment (§17.1) works unchanged because the KEM uses B's
+(not in that Major's suite). A store-and-forward deployment (§17) works unchanged because the KEM uses B's
 published encapsulation key, not a live TLS session. Where both sides already share a PQ TLS session (CNSA §16),
 an implementation MAY replace the KEM step with the TLS exporter (`label "foretias sync"`, context `round_id ‖
 nonce_A ‖ nonce_B`); the rest is unchanged (Q12).

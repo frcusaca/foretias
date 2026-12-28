@@ -191,6 +191,12 @@ machine), `org` (families run by one organization), `swarm` (families of distinc
 network namespace), `planet`, `system`. A `GoS-2[dom=device]` stamp protects against one faulty
 component, not against the device owner (§8.1).
 
+**Synchronicity and chronon semantics (cross-reference).** `specs/CHRONON_SYNCHRONICITY_SPEC.md` defines the
+attestation progression L0 (one-way) → L1 (mutual) → L2 (pairwise synchronicity) → L3 (n-way mutual) → L4 (n-way
+synchronicity) and maps it onto this ladder (its §9.3): all levels feed GoS-2, with two proposed GoS-2 parameters,
+`bound` (one-sided / two-sided) and `sync=[n, w]`; partial round outcomes are graded only from the participants
+with checked evidence. It also defines what a chronon means and how verify output explains it (its §3, §6).
+
 **Durability is a different axis from authenticity.** GoS-3 adds survivability, not stronger
 forgery resistance. It sits on the ladder because a stamp nobody can check in ten years is, for the
 end user, as bad as a forged one. Open question Q2 asks whether to split it out as a second axis.
