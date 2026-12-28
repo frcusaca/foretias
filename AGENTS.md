@@ -203,7 +203,7 @@ foretias/                               # Repository root
 │   │   ├── Cargo.toml                  # foretias-server (depends on foretias-core, foretias-client, libp2p)
 │   │   ├── src/
 │   │   │   ├── lib.rs                  # Re-exports: server, communerd, calendar, calendar_store, metrics, probity
-│   │   │   ├── main.rs                 # CLI (Rust): "foretias" binary — serve/stamp/verify/prove-verification/inspect-attestations
+│   │   │   ├── main.rs                 # CLI (Rust): "foretias" binary — serve/stamp/verify/verify-with-proof/status/inspect-attestations
 │   │   │   ├── server/                 # TimeFamilyServer (stamp, verify, integrity_check, daemon, JSON-RPC, HTTP handlers)
 │   │   │   ├── communerd/              # P2P layer: Communerd tiers (Reader/Server/P2P), libp2p swarm, DHT, gossipsub, peer pool, mutual attestation
 │   │   │   ├── calendar/               # Calendar wrapper
@@ -483,35 +483,50 @@ cd p2p/core && make install PREFIX=/usr/local
 ### 6. CLI Usage — Rust Binary (`foretias`)
 
 ```bash
-# Build first:
-cd p2p && cargo build --release
+# Build first (the binary lands in the cargo target dir: $CARGO_TARGET_DIR, or
+# `cargo metadata --format-version 1 --no-deps` -> target_directory; p2p/target by default):
+cd p2p && cargo build --release -p foretias-server
 
-# Start server (daemon, stamps every chronon):
-target/release/foretias serve --addr 127.0.0.1:4001 --chronon_ns 60000000000
+# Start server (daemon, ticks every chronon; default chronon is 60 s):
+target/release/foretias serve --addr 127.0.0.1:4001 --chronon-ns 60000000000
 
-# Start server with persistence:
+# Start server with persistence (--persist-path is a DIRECTORY; the calendar is
+# saved as <dir>/<TBID_HEX>.json on every stamp and on Ctrl-C/SIGINT):
 target/release/foretias serve --addr 127.0.0.1:4001 --persist-path /tmp/cal
 
-# Start server in dormant mode (verify-only, loads persisted calendar):
-target/release/foretias serve --addr 127.0.0.1:4001 --start-dormant --persist-path /tmp/cal
+# Start server in dormant mode (verify-only). Here --persist-path is the saved
+# calendar FILE, not the directory:
+target/release/foretias serve --addr 127.0.0.1:4002 --start-dormant --persist-path /tmp/cal/<TBID_HEX>.json
 
-# Start server with P2P peers:
-target/release/foretias serve --addr 127.0.0.1:4001 --peer 127.0.0.1:4002 --mutually_attest_every_chronons 10
+# Start a P2P node: pinned libp2p listen address, plus --known-servers = the
+# libp2p host:port (another node's --p2p-listen port, NOT its RPC port):
+target/release/foretias serve --addr 127.0.0.1:4001 --p2p-listen /ip4/127.0.0.1/tcp/9901 \
+    --known-servers 127.0.0.1:9902 --mutually-attest-every-chronons 10
 
-# Stamp a message (sends to running server via Noise+JSON-RPC):
+# Static attestation peer (--peer host:port, repeatable; see CLI_SPECIFIED.md). Until
+# LOCAL_SWARM_ENABLEMENT R1/R4 land, --peer only attaches Communerd; no attestation traffic is sent:
+target/release/foretias serve --addr 127.0.0.1:4001 --peer 127.0.0.1:4002 --mutually-attest-every-chronons 10
+
+# Stamp a message (sends to running server via Noise+JSON-RPC; prints the stamp JSON):
 target/release/foretias stamp --message "hello world" --server 127.0.0.1:4001
 
-# Stamp from file:
+# Stamp from file, saving the stamp:
 target/release/foretias stamp --message-file myfile.txt --server 127.0.0.1:4001 --stamp-output stamp.json
 
-# Verify a stamp (server-side verification):
+# Verify a stamp (server-side verification; prints {"method": ..., "valid": true|false}):
 target/release/foretias verify --message "hello world" --foretis-file stamp.json --server 127.0.0.1:4001
 
-# Prove verification (fetch calendar slice, verify locally):
-target/release/foretias prove-verification --message "hello world" --foretis-file stamp.json --server 127.0.0.1:4001
+# Verify with proof (fetch calendar slice, verify locally; prints {"verified": ..., "calendar_records": [...], ...}):
+target/release/foretias verify-with-proof --message "hello world" --foretis-file stamp.json --server 127.0.0.1:4001
 
-# Inspect external attestations in a persisted calendar:
-target/release/foretias inspect-attestations --calendar /tmp/cal/calendar.json
+# Query a running server's status (Noise JSON-RPC --addr, not the libp2p port); prints
+# {"tbid", "tbn", "tick_count", "peer_count", "discovered_tbids": [hex, ...], "p2p_enabled", "dormant"}.
+# discovered_tbids = other TBIDs learned from validated DHT registration records (read-only):
+target/release/foretias status --server 127.0.0.1:4001
+
+# Inspect external attestations in a persisted calendar file (each line ends with
+# content=not-re-checkable-offline; the signature is checked against the stored attester tick key):
+target/release/foretias inspect-attestations --calendar /tmp/cal/<TBID_HEX>.json
 ```
 
 ### 7. CLI Usage — Python (backburnered)
@@ -583,9 +598,6 @@ cd p2p && cargo fmt --check                       # Must pass (no formatting cha
 **Clippy configuration:** `too-many-lines-threshold = 100`, `too-many-arguments-threshold = 7`
 **rustfmt configuration:** `max_width = 100`, `tab_spaces = 4`, `edition = "2021"`
 **cargo-geiger baseline:** foretias-server has 302/1,075 unsafe functions (expected — libp2p + FFI). foretias-core and foretias-client own code has 0/0 unsafe.
-
-**Known flaky tests:**
-- `snapshot_suite::tests::compare_mismatch_when_different` — PID collision in parallel runs. Passes when run individually.
 
 ## Development Rules
 
@@ -746,7 +758,7 @@ All chunk-handling preserves the type-enforced trust boundary — no raw `Chrono
 
 ### Known Limitations
 
-- `Unprocessed<ChrononRecord>::verify` in `core-engine/src/foretias/clean_auth.rs:269` returns `CleanAuthError::NotYetImplemented` for `tb_version >= 1`. Until PQC genesis verification ships, the full source→mirror dump cannot complete end-to-end; the wire path works but the receiver's chain verifier stubs out. The blocked integration test (`tests/mirror_integration.rs::source_dumps_history_to_mirror`) is `#[ignore]` with that reason.
+- Genesis verification for `tb_version 1` is restored (LOCAL_SWARM_ENABLEMENT R8): the inbound gate checks the TBID dual-key signature over `tbid ‖ 1 ‖ public_key` and the Ed25519 auto-attestation, and rejects unsigned `tb_version 0` genesis records. `tests/mirror_integration.rs::source_dumps_history_to_mirror` runs un-ignored. `CommunerdetteLine` fetches of a mid-chain record are anchored by walking the chain from genesis or from a cached authenticated checkpoint (LOCAL_SWARM_ENABLEMENT D1, `communerd/chain_anchor.rs`).
 - `DUMP_CHUNK_SIZE` is currently 1 (the spec target is 64 records or 1 MB). Raised once the verifier ships and chunk-size sweeps are measured.
 
 ### Spec References

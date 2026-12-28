@@ -42,8 +42,29 @@ impl TickObserver for NoOpObserver {
 pub mod config;
 pub mod handlers;
 pub mod jsonrpc;
+pub mod request_origin;
 
 pub use config::ForetiasServerConfig;
+pub use request_origin::{RequestOrigin, RequesterBindingError};
+
+/// Maximum number of foreign TBIDs this node mirrors.
+const MAX_MIRRORED_TBIDS: usize = 64;
+
+/// Directory for this node's MirrorStore (R6: per-peer, never shared).
+///
+/// With a persist directory the mirrors live beside the calendar under
+/// `<persist>/mirrors`; otherwise a per-TBID directory under the system temp
+/// dir keeps several local peers from colliding on one host.
+fn mirror_store_dir(persist_dir: Option<&std::path::Path>, tbid: &Tbid) -> std::path::PathBuf {
+    match persist_dir {
+        Some(dir) => dir.join("mirrors"),
+        None => {
+            let hex = tbid.to_hex();
+            let prefix = hex.get(..32).unwrap_or(&hex);
+            std::env::temp_dir().join(format!("foretias-mirrors-{prefix}"))
+        }
+    }
+}
 
 pub struct TimeFamilyServer {
     chronomatter: Arc<Chronomatter>,
@@ -108,10 +129,12 @@ impl TimeFamilyServer {
             CalendarStore::new(Arc::new(encrypted))
         });
 
+        let mirror_dir = mirror_store_dir(persist_path.as_deref(), &tbid);
+
         Ok(Self {
             chronomatter: Arc::new(cm),
             calendar,
-            mirror_store: MirrorStore::new("/tmp/foretias-mirrors", 64),
+            mirror_store: MirrorStore::new(mirror_dir, MAX_MIRRORED_TBIDS),
             calendar_store,
             communerd,
             listen_addr: listen_addr.to_string(),
@@ -126,6 +149,14 @@ impl TimeFamilyServer {
     pub fn from_calendar(path: &str, listen_addr: &str) -> Result<Self, NodeError> {
         use foretias_core::crypto_server;
         use std::sync::Arc as StdArc;
+        // Dormant `--persist-path` names the saved calendar FILE (AGENTS.md §6),
+        // unlike a live server's persist directory.
+        if std::path::Path::new(path).is_dir() {
+            return Err(NodeError::InvalidInput(format!(
+                "dormant mode needs the saved calendar FILE (e.g. <dir>/<TBID_HEX>.json), \
+                 but {path} is a directory"
+            )));
+        }
         let crypto: StdArc<dyn crypto_server::CryptoServer> = StdArc::from(
             crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519)?,
         );
@@ -137,16 +168,24 @@ impl TimeFamilyServer {
         let noise_static_priv = Zeroizing::new(priv_key.bytes);
         priv_key.bytes.fill(0);
 
+        // `path` names the persisted calendar file; the calendar store and the
+        // mirrors live beside it, as they do under a live server's persist dir.
+        let persist_dir = std::path::Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty());
         let calendar_store = {
-            let store_path = std::path::PathBuf::from(path).join("calendar_store.jsonl");
+            let store_path = persist_dir
+                .unwrap_or_else(|| std::path::Path::new("."))
+                .join("calendar_store.jsonl");
             let encrypted = EncryptedJsonlCalendarStore::new(store_path, crypto.clone());
             CalendarStore::new(Arc::new(encrypted))
         };
+        let mirror_dir = mirror_store_dir(persist_dir, &cm.tbid());
 
         Ok(Self {
             chronomatter: Arc::new(cm),
             calendar,
-            mirror_store: MirrorStore::new("/tmp/foretias-mirrors", 64),
+            mirror_store: MirrorStore::new(mirror_dir, MAX_MIRRORED_TBIDS),
             calendar_store: Some(calendar_store),
             communerd: None,
             listen_addr: listen_addr.to_string(),
@@ -280,10 +319,23 @@ impl TimeFamilyServer {
             if !self.calendar.task_queue_started() {
                 let dispatcher: Arc<dyn crate::calendar::MirrorDispatcher> =
                     Arc::clone(communerd) as Arc<dyn crate::calendar::MirrorDispatcher>;
-                let _state = self.calendar.start_task_queue_with_dispatcher(dispatcher);
+                // R4: attestation handlers need Communerd (for per-TBID
+                // CommunerdetteLines only) and Chronomatter (internal stamp).
+                let handles = crate::calendar::AttestationHandles {
+                    communerd: Arc::clone(communerd),
+                    chronomatter: Arc::clone(&self.chronomatter),
+                };
+                let _state = self
+                    .calendar
+                    .start_task_queue_with_handles(dispatcher, Some(handles));
+                let every_n = communerd.config().mutual_attest.every_n_chronons;
+                let targets: Arc<dyn crate::calendar::AttestationTargets> =
+                    Arc::clone(communerd) as Arc<dyn crate::calendar::AttestationTargets>;
+                self.calendar.enable_mutual_attestation(every_n, targets);
                 tracing::info!(
                     component = "server",
-                    "calendar task queue wired with Communerd MirrorDispatcher"
+                    every_n_chronons = every_n,
+                    "calendar task queue wired with Communerd (mirror dispatcher + attestation)"
                 );
             }
         }
@@ -324,8 +376,11 @@ impl TimeFamilyServer {
                                 .enable_time()
                                 .build()
                                 .expect("current_thread runtime");
+                            // Clean client disconnects return Ok; anything
+                            // else is a per-connection fault, not a server
+                            // fault, so it is a WARN (R6).
                             if let Err(e) = rt.block_on(handle_connection(server, stream)) {
-                                tracing::error!("connection error: {}", e);
+                                tracing::warn!("connection error: {}", e);
                             }
                         });
                     }
@@ -366,6 +421,7 @@ impl TimeFamilyServer {
 impl CommunerdRpcHandler for TimeFamilyServer {
     async fn handle(
         &self,
+        peer: libp2p::PeerId,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, TransportError> {
@@ -378,7 +434,7 @@ impl CommunerdRpcHandler for TimeFamilyServer {
         jsonrpc_request_envelope.insert("params".into(), params);
         let req_val = serde_json::Value::Object(jsonrpc_request_envelope);
 
-        match process_request_from_value(self, req_val) {
+        match process_request_from_value(self, req_val, RequestOrigin::Libp2pPeer(peer)).await {
             Ok(resp) => {
                 Ok(serde_json::to_value(&resp)
                     .map_err(|e| TransportError::Decode(e.to_string()))?)
@@ -395,9 +451,11 @@ async fn jsonrpc_handler(
     State(server): State<Arc<TimeFamilyServer>>,
     Json(req): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
-    let resp = process_request_from_value(&server, req).unwrap_or_else(|e| {
-        jsonrpc::JsonRpcResponse::error(None, jsonrpc::INTERNAL_ERROR, e.to_string())
-    });
+    let resp = process_request_from_value(&server, req, RequestOrigin::Http)
+        .await
+        .unwrap_or_else(|e| {
+            jsonrpc::JsonRpcResponse::error(None, jsonrpc::INTERNAL_ERROR, e.to_string())
+        });
     Json(serde_json::to_value(resp).unwrap_or(serde_json::Value::Null))
 }
 
@@ -430,7 +488,11 @@ async fn handle_connection(
 
     loop {
         let ciphertext = match read_length_prefixed(&mut reader).await {
-            Ok(ct) => ct,
+            Ok(Frame::Message(ct)) => ct,
+            Ok(Frame::Closed) => {
+                tracing::debug!(component = "server", peer = %peer_addr.as_deref().unwrap_or("unknown"), "client disconnected");
+                return Ok(());
+            }
             Err(e) => {
                 tracing::warn!("read error: {}", e);
                 return Err(e);
@@ -461,7 +523,7 @@ async fn handle_connection(
             break;
         }
 
-        let response = match process_request(&server, &line) {
+        let response = match process_request(&server, &line, RequestOrigin::NoisePtp).await {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!("request processing error: {}", e);
@@ -484,18 +546,33 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn read_length_prefixed(
-    reader: &mut tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
-) -> Result<Vec<u8>, NodeError> {
+/// One read from a length-prefixed connection.
+#[derive(Debug, PartialEq, Eq)]
+enum Frame {
+    /// A complete frame body.
+    Message(Vec<u8>),
+    /// The peer closed the connection at (or inside) the length prefix —
+    /// a normal client disconnect, not an error.
+    Closed,
+}
+
+async fn read_length_prefixed<R>(reader: &mut R) -> Result<Frame, NodeError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let mut len_buf = [0u8; 4];
-    tokio::io::AsyncReadExt::read_exact(reader, &mut len_buf).await?;
+    match tokio::io::AsyncReadExt::read_exact(reader, &mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(Frame::Closed),
+        Err(e) => return Err(e.into()),
+    }
     let len = u32::from_le_bytes(len_buf) as usize;
     if len > MAX_REQUEST_LINE_BYTES + 65535 {
         return Err(NodeError::Internal("oversized message".into()));
     }
     let mut buf = vec![0u8; len];
     tokio::io::AsyncReadExt::read_exact(reader, &mut buf).await?;
-    Ok(buf)
+    Ok(Frame::Message(buf))
 }
 
 async fn write_length_prefixed(
@@ -509,9 +586,18 @@ async fn write_length_prefixed(
     Ok(())
 }
 
-pub(crate) fn process_request_from_value(
+/// Dispatch one JSON-RPC request to its handler.
+///
+/// Async because handlers that consult Communerd must `.await` it: every caller
+/// (Noise TCP per-connection runtime, libp2p inbound, axum) already runs inside a
+/// tokio runtime, where `Handle::current().block_on(..)` panics.
+///
+/// `origin` is what the transport authenticated about the sender; handlers that
+/// act on behalf of a claimed TBID check it (`RequestOrigin::bind_requester`).
+pub(crate) async fn process_request_from_value(
     server: &TimeFamilyServer,
     req: serde_json::Value,
+    origin: RequestOrigin,
 ) -> Result<JsonRpcResponse, NodeError> {
     let jsonrpc = req
         .get("jsonrpc")
@@ -540,10 +626,10 @@ pub(crate) fn process_request_from_value(
         "channel_bind_challenge" => Ok(handlers::handle_channel_bind_challenge(server, params)),
         "authenticated_ping" => Ok(handlers::handle_authenticated_ping(server, params)),
         "stamp" => Ok(handlers::handle_stamp(server, params)),
-        "route_stamp" => Ok(handlers::handle_route_stamp(server, params)),
-        "verify" => Ok(handlers::handle_verify(server, params)),
-        "status" => Ok(handlers::handle_status(server, params)),
-        "get_calendar_slice" => Ok(handlers::handle_get_calendar_slice(server, params)),
+        "route_stamp" => Ok(handlers::handle_route_stamp(server, params).await),
+        "verify" => Ok(handlers::handle_verify(server, params).await),
+        "status" => Ok(handlers::handle_status(server, params).await),
+        "get_calendar_slice" => Ok(handlers::handle_get_calendar_slice(server, params).await),
         "integrity_check" => Ok(handlers::handle_integrity_check(server, params)),
         "get_peer_score" => Ok(handlers::handle_get_peer_score(server, params)),
         "collision_status" => Ok(handlers::handle_collision_status(server, params)),
@@ -566,8 +652,10 @@ pub(crate) fn process_request_from_value(
         "mirror_health_check" => Ok(handlers::handle_mirror_health_check(server, params)),
         "storage_proof_request" => Ok(handlers::handle_storage_proof_request(server, params)),
         "storage_proof_verify" => Ok(handlers::handle_storage_proof_verify(server, params)),
-        "stamp_my_chronon" => Ok(handlers::handle_stamp_my_chronon(server, params)),
-        "stamp_my_chronon_block" => Ok(handlers::handle_stamp_my_chronon_block(server, params)),
+        "stamp_my_chronon" => Ok(handlers::handle_stamp_my_chronon(server, params, &origin)),
+        "stamp_my_chronon_block" => Ok(handlers::handle_stamp_my_chronon_block(
+            server, params, &origin,
+        )),
         "get_chronon" => Ok(handlers::handle_get_chronon(server, params)),
         "get_chronon_chain" => Ok(handlers::handle_get_chronon_chain(server, params)),
         _ => Ok(jsonrpc::JsonRpcResponse::error(
@@ -578,8 +666,127 @@ pub(crate) fn process_request_from_value(
     }
 }
 
-fn process_request(server: &TimeFamilyServer, line: &str) -> Result<JsonRpcResponse, NodeError> {
+async fn process_request(
+    server: &TimeFamilyServer,
+    line: &str,
+    origin: RequestOrigin,
+) -> Result<JsonRpcResponse, NodeError> {
     let req: serde_json::Value =
         serde_json::from_str(line).map_err(|e| NodeError::Internal(format!("JSON parse: {e}")))?;
-    process_request_from_value(server, req)
+    process_request_from_value(server, req, origin).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirror_dir_derives_from_persist_path() {
+        let tbid = Tbid::from_raw([0x01; 96]);
+        let a = mirror_store_dir(Some(std::path::Path::new("/data/peer-a")), &tbid);
+        let b = mirror_store_dir(Some(std::path::Path::new("/data/peer-b")), &tbid);
+        assert_eq!(a, std::path::Path::new("/data/peer-a/mirrors"));
+        assert_ne!(
+            a, b,
+            "peers with distinct persist paths must not share mirrors"
+        );
+    }
+
+    /// A live server's calendar persisted under a fresh per-test directory.
+    /// Returns `(dir, calendar_file, live_tbid, live_tbn)`.
+    fn persisted_calendar(test: &str) -> (std::path::PathBuf, std::path::PathBuf, Tbid, String) {
+        let dir = std::env::temp_dir().join(format!("foretias_{test}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let live =
+            TimeFamilyServer::new_with_persist("127.0.0.1:0", 1_000_000_000, Some(dir.clone()))
+                .expect("live server");
+        live.chronomatter()
+            .stamp(b"persist me".to_vec(), "e".into())
+            .expect("stamp");
+        live.save().expect("save");
+        let file = dir.join(format!("{}.json", live.tbid().to_hex()));
+        assert!(file.is_file(), "save writes <dir>/<TBID_HEX>.json");
+        (dir, file, live.tbid(), live.tbn().to_string())
+    }
+
+    #[test]
+    fn dormant_server_speaks_for_the_loaded_calendar() {
+        let (dir, file, tbid, tbn) = persisted_calendar("dormant_identity");
+        let dormant = TimeFamilyServer::from_calendar(file.to_str().expect("utf-8"), "127.0.0.1:0")
+            .expect("dormant server");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dormant.is_dormant());
+        assert_eq!(dormant.tbid(), tbid, "dormant must not invent a fresh TBID");
+        assert_eq!(dormant.tbn(), tbn);
+        assert!(!dormant.chronomatter().has_tbid_signing_key());
+    }
+
+    #[test]
+    fn dormant_server_rejects_a_directory_with_an_explicit_error() {
+        let (dir, _file, _, _) = persisted_calendar("dormant_dir");
+        let result = TimeFamilyServer::from_calendar(dir.to_str().expect("utf-8"), "127.0.0.1:0");
+        let _ = std::fs::remove_dir_all(&dir);
+        match result {
+            Err(NodeError::InvalidInput(msg)) => {
+                assert!(msg.contains("FILE") && msg.contains("directory"), "{msg}")
+            }
+            Err(other) => panic!("expected InvalidInput, got {other}"),
+            Ok(_) => panic!("a directory must be rejected in dormant mode"),
+        }
+    }
+
+    #[test]
+    fn dormant_shutdown_save_leaves_loaded_calendar_untouched() {
+        let (dir, file, _, _) = persisted_calendar("dormant_save");
+        let before = std::fs::read(&file).expect("read before");
+        let dormant = TimeFamilyServer::from_calendar(file.to_str().expect("utf-8"), "127.0.0.1:0")
+            .expect("dormant server");
+        dormant.save().expect("dormant save is a no-op");
+        let after = std::fs::read(&file).expect("read after");
+        let entries = std::fs::read_dir(&dir).expect("read dir").count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            before, after,
+            "dormant shutdown must not rewrite the calendar"
+        );
+        assert_eq!(entries, 1, "dormant shutdown must not write new files");
+    }
+
+    #[test]
+    fn mirror_dir_without_persist_path_is_per_tbid() {
+        let a = mirror_store_dir(None, &Tbid::from_raw([0x01; 96]));
+        let b = mirror_store_dir(None, &Tbid::from_raw([0x02; 96]));
+        assert_ne!(a, b, "peers without persist paths must not share mirrors");
+        assert!(a.starts_with(std::env::temp_dir()));
+        assert_ne!(a, std::path::Path::new("/tmp/foretias-mirrors"));
+    }
+
+    #[tokio::test]
+    async fn clean_eof_before_frame_is_a_disconnect_not_an_error() {
+        let mut empty: &[u8] = &[];
+        assert_eq!(
+            read_length_prefixed(&mut empty).await.unwrap(),
+            Frame::Closed
+        );
+        let mut partial_prefix: &[u8] = &[5, 0];
+        assert_eq!(
+            read_length_prefixed(&mut partial_prefix).await.unwrap(),
+            Frame::Closed
+        );
+    }
+
+    #[tokio::test]
+    async fn eof_inside_frame_body_is_an_error() {
+        let mut truncated: &[u8] = &[4, 0, 0, 0, 1, 2];
+        assert!(read_length_prefixed(&mut truncated).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn complete_frame_is_returned() {
+        let mut framed: &[u8] = &[3, 0, 0, 0, 7, 8, 9];
+        assert_eq!(
+            read_length_prefixed(&mut framed).await.unwrap(),
+            Frame::Message(vec![7, 8, 9])
+        );
+    }
 }

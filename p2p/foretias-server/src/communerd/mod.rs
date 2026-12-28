@@ -4,12 +4,14 @@
 //! is shared in communal communion between families, AND he's a nerd about communications.
 
 pub mod capabilities;
+mod chain_anchor;
 mod communerdette;
 pub mod dht_peer_source;
 pub mod json_rpc_transport;
 pub mod libp2p_transport;
 pub mod p2p;
 pub mod peer_pool;
+pub mod registration;
 pub mod tiers;
 pub mod transport;
 
@@ -17,6 +19,7 @@ pub use communerdette::{
     ActiveRoute, CommunerdetteLine, CommunerdetteStats, CommunerdetteStatusSummary,
     TbidBindingStatus,
 };
+pub use registration::{DiscoveryRequest, RegistrationSigner};
 pub use tiers::{CommunerdP2P, CommunerdServer};
 
 use bon::Builder;
@@ -50,6 +53,7 @@ use self::libp2p_transport::Libp2pTransport;
 use self::p2p::events::NetworkEvent;
 use self::p2p::swarm::{build_and_spawn_swarm, CommunerdRpcHandler, SwarmCommand};
 use self::peer_pool::PeerPool;
+use self::registration::{RegistrationSchedule, RegistrationState};
 use self::transport::{PeerAddr, PeerTransport, TransportError};
 use crate::calendar::Calendar;
 use crate::probity::{handle_gossip_message, ProbityReportRecord, ProbityStore};
@@ -126,63 +130,11 @@ impl GossipLoopConfig {
     }
 }
 
-/// Configuration for self-registration refresh.
-#[derive(Builder)]
-pub struct RegistrationConfig {
-    /// Command sender for swarm commands.
-    pub cmd_tx: tokio::sync::mpsc::UnboundedSender<SwarmCommand>,
-    /// DHT namespace.
-    pub namespace: Arc<parking_lot::Mutex<String>>,
-    /// Time Being ID.
-    pub tbid: Tbid,
-    /// Chronon period in nanoseconds.
-    pub chronon_ns: u64,
-    /// JSON-RPC address.
-    pub json_rpc_addr: String,
-    /// Local multiaddress.
-    pub local_multiaddr: Arc<parking_lot::Mutex<Option<libp2p::Multiaddr>>>,
-    /// Local PeerId.
-    pub peer_id: libp2p::PeerId,
-    /// Clock for timestamp generation.
-    pub clock: Arc<dyn Clock>,
-    /// Cryptographic server for signing.
-    pub crypto: Arc<dyn CryptoServer>,
-}
-
-impl RegistrationConfig {
-    /// Create a new RegistrationConfig from the given parameters.
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        cmd_tx: tokio::sync::mpsc::UnboundedSender<SwarmCommand>,
-        namespace: Arc<parking_lot::Mutex<String>>,
-        tbid: Tbid,
-        chronon_ns: u64,
-        json_rpc_addr: String,
-        local_multiaddr: Arc<parking_lot::Mutex<Option<libp2p::Multiaddr>>>,
-        peer_id: libp2p::PeerId,
-        clock: Arc<dyn Clock>,
-        crypto: Arc<dyn CryptoServer>,
-    ) -> Self {
-        Self {
-            cmd_tx,
-            namespace,
-            tbid,
-            chronon_ns,
-            json_rpc_addr,
-            local_multiaddr,
-            peer_id,
-            clock,
-            crypto,
-        }
-    }
-}
-
 /// Peer registration record stored in the DHT for self-registration and peer discovery.
 ///
 /// The `signature` field is an Ed25519 signature over `canonical_payload()` produced
-/// by the TBID owner's signing key. Records without a signature are accepted under
-/// a legacy compatibility window; tighten to required after all peers upgrade
-/// (TODO(post-v0.7): require signature).
+/// by the TBID owner's signing key. Records without a signature are rejected
+/// (D8: the legacy unsigned-record window is closed).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PeerRegistrationRecord {
     pub(crate) peer_id: String,
@@ -193,9 +145,8 @@ pub struct PeerRegistrationRecord {
     pub(crate) registered_at_ns: u64,
     #[serde(default = "default_capabilities")]
     pub(crate) capabilities: Vec<PeerCapability>,
-    /// Ed25519 signature over canonical_payload(). `#[serde(default)]` allows
-    /// legacy un-signed records from pre-signing peers to deserialize; the
-    /// consume path treats empty as "legacy" and logs a warn.
+    /// Ed25519 signature over canonical_payload(). `#[serde(default)]` lets a
+    /// legacy un-signed record deserialize so validation can reject it by name.
     #[serde(default)]
     pub(crate) signature: Vec<u8>,
 }
@@ -306,8 +257,9 @@ impl PeerRegistrationRecord {
 /// fails structural or signature validation, and Err for an unexpected crypto error
 /// (caller treats both Ok(false) and Err the same: skip the record with a warn log).
 ///
-/// Legacy compatibility (transitional): a record with `signature.is_empty()` is
-/// accepted with a debug log. TODO(post-v0.7): drop the legacy branch and reject.
+/// The TBID must be a well-formed 96-byte TBID, and the signature is required:
+/// a legacy unsigned record proves nothing about who published it, so it is
+/// rejected (D8; the transitional legacy-compat window is closed).
 #[doc(hidden)]
 pub fn validate_peer_registration(
     record: &PeerRegistrationRecord,
@@ -317,7 +269,7 @@ pub fn validate_peer_registration(
     if record.peer_id.is_empty() {
         return Ok(false);
     }
-    if record.tbid.len() < 64 || record.tbid.chars().any(|c| !c.is_ascii_hexdigit()) {
+    if Tbid::from_hex(&record.tbid).is_err() {
         return Ok(false);
     }
     if record.json_rpc.is_empty() {
@@ -326,11 +278,11 @@ pub fn validate_peer_registration(
 
     // Signature check.
     if record.signature.is_empty() {
-        tracing::debug!(
+        tracing::warn!(
             tbid = %record.tbid,
-            "DHT record without signature (pre-signing peer); accepted under legacy compat"
+            "DHT record without signature (legacy); discarding"
         );
-        return Ok(true);
+        return Ok(false);
     }
     let pubkey = match hex::decode(&record.tbid) {
         Ok(b) => b,
@@ -354,6 +306,17 @@ pub fn validate_peer_registration(
         );
     }
     Ok(valid)
+}
+
+/// Outcome of offering a discovered peer to the peer pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    /// Not yet in the pool and below the cap: add it.
+    New,
+    /// Already in the pool: nothing to do.
+    Known,
+    /// Pool is at `--max-discovered-peers`: skip.
+    AtCapacity,
 }
 
 /// Communerd — all P2P traffic flows through this component.
@@ -383,12 +346,22 @@ pub struct Communerd {
     pending_family_lookups: PendingFamilyLookupMap,
     calendar: Arc<parking_lot::RwLock<Option<Arc<Calendar>>>>,
     communerdettes: Arc<DashMap<Tbid, Arc<communerdette::Communerdette>>>,
+    /// D1: authenticated chain checkpoints per remote TBID (bounded, LRU).
+    chain_anchors: Arc<chain_anchor::ChainAnchorCache>,
     /// Family Cache: TBID → CleanFullyAuthenticated<FamilyRecord>.
     /// Indexed by every member TBID for fast reverse lookup.
     family_cache: Arc<DashMap<String, Arc<CleanFullyAuthenticated<FamilyRecord>>>>,
     /// Group 4b: peer-pool change callback (typically the Calendar).
     /// Fires after every peer add/remove with the current peer-pool snapshot.
     peer_change_cb: Arc<parking_lot::Mutex<Option<Arc<dyn PeerChangeCallback>>>>,
+    /// R2: background DHT registration/discovery loop (owned; aborted by `stop_discovery`).
+    registration_task: Arc<OnceLock<tokio::task::JoinHandle<()>>>,
+    /// R2: set by the gossip loop when a registration PUT is confirmed.
+    registration_state: Arc<RegistrationState>,
+    /// R6: cap on peer-pool growth through DHT discovery (`--max-discovered-peers`).
+    max_discovered_peers: Arc<std::sync::atomic::AtomicUsize>,
+    /// Open libp2p connections (ConnectionEstablished minus ConnectionClosed).
+    connection_count: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Clone for Communerd {
@@ -416,8 +389,13 @@ impl Clone for Communerd {
             pending_family_lookups: Arc::clone(&self.pending_family_lookups),
             calendar: Arc::clone(&self.calendar),
             communerdettes: Arc::clone(&self.communerdettes),
+            chain_anchors: Arc::clone(&self.chain_anchors),
             family_cache: Arc::clone(&self.family_cache),
             peer_change_cb: Arc::clone(&self.peer_change_cb),
+            registration_task: Arc::clone(&self.registration_task),
+            registration_state: Arc::clone(&self.registration_state),
+            max_discovered_peers: Arc::clone(&self.max_discovered_peers),
+            connection_count: Arc::clone(&self.connection_count),
         }
     }
 }
@@ -467,8 +445,13 @@ impl Communerd {
             pending_family_lookups: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             calendar: Arc::new(parking_lot::RwLock::new(None)),
             communerdettes: Arc::new(DashMap::new()),
+            chain_anchors: Arc::new(chain_anchor::ChainAnchorCache::default()),
             family_cache: Arc::new(DashMap::new()),
             peer_change_cb: Arc::new(parking_lot::Mutex::new(None)),
+            registration_task: Arc::new(OnceLock::new()),
+            registration_state: Arc::new(RegistrationState::default()),
+            max_discovered_peers: Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX)),
+            connection_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
@@ -870,16 +853,46 @@ impl Communerd {
                     peer_id,
                     addresses: _,
                 } => {
-                    Self::handle_dht_peer_discovered(&peer_id, &peer_pool, &clock).await;
+                    Self::handle_dht_peer_discovered(&peer_id, &peer_pool, &clock, &communerd)
+                        .await;
                 }
-                NetworkEvent::Connected { .. }
-                | NetworkEvent::Disconnected { .. }
-                | NetworkEvent::Identified { .. }
+                NetworkEvent::ProvidersFound { key, providers } => {
+                    communerd
+                        .handle_providers_found(&key, &providers, &peer_pool, &clock)
+                        .await;
+                }
+                NetworkEvent::ListenReady { multiaddr } => {
+                    communerd.record_listen_addr(multiaddr);
+                }
+                NetworkEvent::RecordPutOk { key } => {
+                    if communerd.registration_state.confirm_put(&key) {
+                        tracing::info!(
+                            component = "communerd",
+                            "communerd: DHT self-registration confirmed"
+                        );
+                    }
+                }
+                NetworkEvent::RecordPutError { key, error } => {
+                    tracing::warn!(
+                        component = "communerd",
+                        key = %String::from_utf8_lossy(&key.to_vec()),
+                        %error,
+                        "communerd: DHT record PUT failed"
+                    );
+                }
+                NetworkEvent::Connected { .. } => {
+                    communerd
+                        .connection_count
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                NetworkEvent::Disconnected { .. } => {
+                    communerd
+                        .connection_count
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                NetworkEvent::Identified { .. }
                 | NetworkEvent::PingSuccess { .. }
                 | NetworkEvent::DhtBootstrapComplete
-                | NetworkEvent::ListenReady { .. }
-                | NetworkEvent::RecordPutOk { .. }
-                | NetworkEvent::RecordPutError { .. }
                 | NetworkEvent::DhtPeerDiscoveredByCapability { .. }
                 | NetworkEvent::PeerRegistrationRetrieved { .. } => {}
             }
@@ -926,8 +939,11 @@ impl Communerd {
         pending_family_lookups: &PendingFamilyLookupMap,
         communerd: &Communerd,
     ) {
-        if key.to_vec().ends_with(b"/peers/v1") {
-            Self::handle_peer_records(records, crypto, clock, peer_pool).await;
+        if let Some(key_owner) = registration::peer_record_key_owner(key) {
+            Self::handle_peer_records(
+                &key_owner, records, crypto, clock, peer_pool, tbid_index, communerd,
+            )
+            .await;
         }
         let key_bytes = key.to_vec();
         if !key_bytes.ends_with(b"/v1") {
@@ -946,31 +962,84 @@ impl Communerd {
         }
     }
 
+    /// Admit validated per-peer registration records into the peer pool.
+    ///
+    /// `key_owner` is the PeerId the record key belongs to. Skips anything
+    /// [`registration::accept_peer_record`] rejects (oversized, undecodable,
+    /// unsigned/invalid, stored under another peer's key, own record) and
+    /// anything beyond the `--max-discovered-peers` cap. Valid records also
+    /// feed the TBID index and Communerdette route candidates, exactly as
+    /// `/tbid/` records do.
     async fn handle_peer_records(
+        key_owner: &libp2p::PeerId,
         records: &[libp2p::kad::Record],
         crypto: &Arc<dyn CryptoServer>,
         clock: &Arc<dyn Clock>,
         peer_pool: &PeerPool,
+        tbid_index: &Arc<
+            parking_lot::RwLock<std::collections::HashMap<String, PeerRegistrationRecord>>,
+        >,
+        communerd: &Communerd,
     ) {
+        let local_peer_id = communerd.local_peer_id();
         for record in records {
-            let Ok(peer_record) = serde_json::from_slice::<PeerRegistrationRecord>(&record.value)
-            else {
-                continue;
-            };
-            match validate_peer_registration(&peer_record, crypto.as_ref()) {
-                Ok(true) => {}
-                Ok(false) | Err(_) => {
-                    tracing::warn!(component = "communerd", peer_id = %peer_record.peer_id, "communerd: DHT peer record failed validation, skipping");
+            let peer_record = match registration::accept_peer_record(
+                &record.value,
+                key_owner,
+                crypto.as_ref(),
+                local_peer_id.as_ref(),
+            ) {
+                Ok(r) => r,
+                Err(registration::RecordRejection::OwnRecord) => continue,
+                Err(reason) => {
+                    tracing::warn!(component = "communerd", peer = %key_owner, ?reason, "communerd: DHT registration record rejected, skipping");
                     continue;
                 }
-            }
+            };
+            tbid_index
+                .write()
+                .insert(peer_record.tbid.clone(), peer_record.clone());
+            communerd.bridge_dht_to_communerdette(&peer_record.tbid, &peer_record);
             let peer_addr = PeerAddr {
                 json_rpc: peer_record.json_rpc.clone(),
                 peer_id: peer_record.peer_id.parse().ok(),
                 last_seen_ns: clock.now_ns().unwrap_or(0),
             };
-            peer_pool.add_peer(peer_addr).await;
-            tracing::info!(component = "communerd", peer = %peer_record.peer_id, "communerd: DHT-discovered peer added to pool");
+            match communerd.admit_discovered(peer_pool, &peer_addr).await {
+                Admission::New => {
+                    peer_pool.add_peer(peer_addr).await;
+                    tracing::info!(component = "communerd", peer = %peer_record.peer_id, rpc = %peer_record.json_rpc, tbid = %peer_record.tbid, "communerd: DHT-discovered peer added to pool");
+                }
+                Admission::Known | Admission::AtCapacity => {}
+            }
+        }
+    }
+
+    /// Decide whether a discovered `addr` may enter the pool (R6 cap).
+    ///
+    /// New addresses are admitted only while the pool is below
+    /// `--max-discovered-peers`; already-known addresses never grow the pool.
+    async fn admit_discovered(&self, peer_pool: &PeerPool, addr: &PeerAddr) -> Admission {
+        let max = self
+            .max_discovered_peers
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let known = peer_pool.known_peers().await;
+        if known.iter().any(|p| p.json_rpc == addr.json_rpc) {
+            return Admission::Known;
+        }
+        if known.len() >= max {
+            tracing::debug!(component = "communerd", max, rpc = %addr.json_rpc, "communerd: max discovered peers reached; not adding");
+            return Admission::AtCapacity;
+        }
+        Admission::New
+    }
+
+    /// Record the swarm's listen address the first time it is reported.
+    fn record_listen_addr(&self, multiaddr: libp2p::Multiaddr) {
+        let mut slot = self._local_multiaddr_arc.lock();
+        if slot.is_none() {
+            tracing::info!(component = "communerd", %multiaddr, "communerd: libp2p listen address ready");
+            *slot = Some(multiaddr);
         }
     }
 
@@ -1010,17 +1079,49 @@ impl Communerd {
         }
     }
 
+    /// Route a GET_PROVIDERS step: registry providers are fetched by their
+    /// per-peer registration key (D8); providers of any other key keep the
+    /// capability-provider path.
+    async fn handle_providers_found(
+        &self,
+        key: &kad::RecordKey,
+        providers: &[libp2p::PeerId],
+        peer_pool: &PeerPool,
+        clock: &Arc<dyn Clock>,
+    ) {
+        let namespace = self.namespace();
+        if *key != registration::registry_key(&namespace) {
+            for peer_id in providers {
+                Self::handle_dht_peer_discovered(peer_id, peer_pool, clock, self).await;
+            }
+            return;
+        }
+        let Some(cmd_tx) = self.p2p_cmd_tx.get() else {
+            return;
+        };
+        let local = self.local_peer_id();
+        for peer_id in providers.iter().filter(|p| Some(**p) != local) {
+            let _ = cmd_tx.send(SwarmCommand::GetRecord {
+                key: registration::peer_record_key(&namespace, peer_id),
+            });
+        }
+    }
+
     async fn handle_dht_peer_discovered(
         peer_id: &libp2p::PeerId,
         peer_pool: &PeerPool,
         clock: &Arc<dyn Clock>,
+        communerd: &Communerd,
     ) {
         let peer_addr = PeerAddr {
             json_rpc: String::new(),
             peer_id: Some(*peer_id),
             last_seen_ns: clock.now_ns().unwrap_or(0),
         };
-        peer_pool.add_peer(peer_addr).await;
+        match communerd.admit_discovered(peer_pool, &peer_addr).await {
+            Admission::New => peer_pool.add_peer(peer_addr).await,
+            Admission::Known | Admission::AtCapacity => return,
+        }
         tracing::info!(component = "communerd", peer = %peer_id, "communerd: DHT-discovered peer added to pool");
     }
 
@@ -1084,215 +1185,201 @@ impl Communerd {
         (score, count)
     }
 
-    pub async fn register_and_discover(
-        &self,
-        known_servers: Vec<String>,
-        namespace: &str,
-        tbid: Tbid,
-        chronon_ns: u64,
-        json_rpc_addr: &str,
-        _max_peers: usize,
-    ) -> Result<(), NodeError> {
-        let Some(cmd_tx) = self.p2p_cmd_tx.get() else {
+    /// Dial known servers, then self-register in the DHT and discover peers.
+    ///
+    /// Implements the `CLI_SPECIFIED.md` "Known Servers Flow". Validates the
+    /// request synchronously (P2P enabled, known-server addresses parse), then
+    /// spawns the registration loop as a Communerd-owned background task so the
+    /// caller (e.g. `serve` startup) is not blocked. The loop waits (bounded)
+    /// for the listen address, retries with bounded backoff until a PUT is
+    /// confirmed, and keeps discovering so late joiners are found. Failures are
+    /// logged at WARN with cause. Calling it again while a loop runs is a no-op.
+    ///
+    /// # Errors
+    /// Returns an error if P2P is not enabled or a known-server address is invalid.
+    pub fn register_and_discover(&self, req: DiscoveryRequest) -> Result<(), NodeError> {
+        let Some(cmd_tx) = self.p2p_cmd_tx.get().cloned() else {
             return Err(NodeError::Internal("P2P not enabled".into()));
         };
-
         let peer_id = self
             .local_peer_id
             .get()
             .copied()
             .ok_or_else(|| NodeError::Internal("PeerId not available".into()))?;
 
-        // Step 1: Shuffle known servers so each node connects in random order
-        let mut servers: Vec<String> = known_servers
+        // Legacy self-recognition by RPC address, then resolve to libp2p addrs.
+        let mut servers: Vec<libp2p::Multiaddr> = req
+            .known_servers()
             .iter()
-            .filter(|s| {
-                // Self-recognition: skip dialing our own RPC address
-                if *s == json_rpc_addr {
-                    tracing::debug!(addr = %s, "skipping self-dial (matches own RPC address)");
-                    false
-                } else {
-                    true
-                }
-            })
-            .cloned()
-            .collect();
-        let mut rng = rand::thread_rng();
-        servers.shuffle(&mut rng);
+            .filter(|s| s.as_str() != req.json_rpc_addr())
+            .map(|s| resolve_known_server(s))
+            .collect::<Result<_, _>>()?;
+        servers.shuffle(&mut rand::thread_rng());
 
-        // Dial all (non-self) known servers in random order
-        for addr_str in &servers {
-            let multiaddr = resolve_known_server(addr_str)?;
-            let _ = cmd_tx.send(SwarmCommand::Dial { addr: multiaddr });
+        self.max_discovered_peers
+            .store(req.max_peers(), std::sync::atomic::Ordering::Relaxed);
+
+        if self.registration_task.get().is_some() {
+            return Ok(());
         }
-
-        // Wait a moment for connections to establish
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-        // Step 2: Get our listen address
-        let my_multiaddr = self
-            .local_multiaddr()
-            .ok_or_else(|| NodeError::Internal("timed out waiting for listen address".into()))?;
-
-        // Step 3: Bootstrap DHT
-        let _ = cmd_tx.send(SwarmCommand::Bootstrap);
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-
-        // Step 4: Self-register (PUT record).
-        // Build the record with empty signature, sign canonical_payload, then
-        // populate the signature field before serialization. Both DHT records
-        // (peers/v1 and tbid/v1) carry the same signed PeerRegistrationRecord.
-        let key = kad::RecordKey::new(&format!("/foretias/{namespace}/peers/v1"));
-        let mut peer_record = PeerRegistrationRecord {
-            peer_id: peer_id.to_string(),
-            tbid: tbid.to_hex(),
-            multiaddr: my_multiaddr.to_string(),
-            json_rpc: json_rpc_addr.to_string(),
-            chronon_ns,
-            registered_at_ns: self.clock.now_ns().unwrap_or(0),
-            capabilities: vec![PeerCapability::AttestWilling],
-            signature: Vec::new(),
-        };
-        let canonical = peer_record.canonical_payload();
-        let sig = self
-            .crypto
-            .sign(&canonical)
-            .map_err(|e| NodeError::Internal(format!("DHT record sign: {e}")))?;
-        peer_record.set_signature(sig.bytes.to_vec());
-
-        let record = kad::Record {
-            key: key.clone(),
-            value: serde_json::to_vec(&peer_record)
-                .map_err(|e| NodeError::Internal(format!("serialization error: {e}")))?,
-            publisher: Some(peer_id),
-            expires: None,
-        };
-        let _ = cmd_tx.send(SwarmCommand::PutRecord {
-            key: key.clone(),
-            record,
-        });
-        tracing::info!(component = "communerd", peer = %peer_id, "communerd: self-registration initiated");
-
-        let tbid_hex = tbid.to_hex();
-        let tbid_key = kad::RecordKey::new(&format!("/foretias/{namespace}/tbid/{tbid_hex}/v1"));
-        let tbid_record = kad::Record {
-            key: tbid_key.clone(),
-            value: serde_json::to_vec(&peer_record)
-                .map_err(|e| NodeError::Internal(format!("serialization error: {e}")))?,
-            publisher: Some(peer_id),
-            expires: None,
-        };
-        let _ = cmd_tx.send(SwarmCommand::PutRecord {
-            key: tbid_key.clone(),
-            record: tbid_record,
-        });
-        tracing::info!(component = "communerd", tbid = %tbid_hex, "communerd: TBID index record published");
-
-        // Step 5: Discover peers (GET record)
-        let _ = cmd_tx.send(SwarmCommand::GetRecord { key: key.clone() });
-
-        // Step 6: Start background registration refresh task
-        let cmd_tx_clone = cmd_tx.clone();
-        let ns = self.namespace.clone();
-        let tbid_arc = tbid;
-        let chronon = chronon_ns;
-        let rpc = json_rpc_addr.to_string();
-        let ma_arc = self._local_multiaddr_arc.clone();
-        let pid = peer_id;
-        let clock_refresh = Arc::clone(&self.clock);
-        let crypto_refresh = Arc::clone(&self.crypto);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-            loop {
-                interval.tick().await;
-                Self::refresh_self_registration(
-                    RegistrationConfig::builder()
-                        .cmd_tx(cmd_tx_clone.clone())
-                        .namespace(ns.clone())
-                        .tbid(tbid_arc)
-                        .chronon_ns(chronon)
-                        .json_rpc_addr(rpc.clone())
-                        .local_multiaddr(ma_arc.clone())
-                        .peer_id(pid)
-                        .clock(Arc::clone(&clock_refresh))
-                        .crypto(Arc::clone(&crypto_refresh))
-                        .build(),
-                )
+        self.registration_state.set_own_key(req.peer_key(&peer_id));
+        if !req.can_register() {
+            tracing::info!(
+                component = "communerd",
+                "communerd: no TBID signing key (verify-only); DHT discovery only, self-registration disabled"
+            );
+        }
+        let communerd = self.clone();
+        let task = tokio::spawn(async move {
+            communerd
+                .registration_loop(cmd_tx, peer_id, servers, req)
                 .await;
-            }
         });
-
+        if let Err(dup) = self.registration_task.set(task) {
+            dup.abort();
+        }
         Ok(())
     }
 
-    async fn refresh_self_registration(config: RegistrationConfig) {
-        let RegistrationConfig {
-            cmd_tx,
-            namespace,
-            tbid,
-            chronon_ns,
-            json_rpc_addr,
-            local_multiaddr,
-            peer_id,
-            clock,
-            crypto,
-        } = config;
-        let ns = namespace.lock().clone();
-        let key = kad::RecordKey::new(&format!("/foretias/{ns}/peers/v1"));
-        let ma = match local_multiaddr.lock().clone() {
-            Some(m) => m.to_string(),
-            None => return,
-        };
-        let mut peer_record = PeerRegistrationRecord {
-            peer_id: peer_id.to_string(),
-            tbid: tbid.to_hex(),
-            multiaddr: ma,
-            json_rpc: json_rpc_addr.clone(),
-            chronon_ns,
-            registered_at_ns: clock.now_ns().unwrap_or(0),
-            capabilities: vec![PeerCapability::AttestWilling],
-            signature: Vec::new(),
-        };
-        let canonical = peer_record.canonical_payload();
-        match crypto.sign(&canonical) {
-            Ok(sig) => {
-                peer_record.set_signature(sig.bytes.to_vec());
+    /// Stop the background registration/discovery loop, if running.
+    pub fn stop_discovery(&self) {
+        if let Some(task) = self.registration_task.get() {
+            task.abort();
+        }
+    }
+
+    /// Wait (bounded) until the swarm reports a listen address.
+    async fn wait_for_listen_addr(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Option<libp2p::Multiaddr> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(ma) = self.local_multiaddr() {
+                return Some(ma);
             }
-            Err(e) => {
-                tracing::warn!("failed to sign refresh peer record: {e}");
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn registration_loop(
+        &self,
+        cmd_tx: tokio::sync::mpsc::UnboundedSender<SwarmCommand>,
+        peer_id: libp2p::PeerId,
+        servers: Vec<libp2p::Multiaddr>,
+        req: DiscoveryRequest,
+    ) {
+        let mut schedule = RegistrationSchedule::default();
+        loop {
+            let confirmed = registration::round_settled(
+                req.can_register(),
+                self.registration_state.is_confirmed(),
+                self.connection_count
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    > 0,
+            );
+            if let Err(e) = self
+                .registration_round(&cmd_tx, peer_id, &servers, &req, &mut schedule, confirmed)
+                .await
+            {
+                tracing::warn!(component = "communerd", error = %e, "communerd: DHT registration round failed; will retry");
+            }
+            if cmd_tx.is_closed() {
+                tracing::warn!(
+                    component = "communerd",
+                    "communerd: swarm stopped; registration loop exiting"
+                );
                 return;
+            }
+            tokio::time::sleep(schedule.next_delay(confirmed)).await;
+        }
+    }
+
+    /// One round: dial (until confirmed), bootstrap, PUT (when due), GET peers.
+    async fn registration_round(
+        &self,
+        cmd_tx: &tokio::sync::mpsc::UnboundedSender<SwarmCommand>,
+        peer_id: libp2p::PeerId,
+        servers: &[libp2p::Multiaddr],
+        req: &DiscoveryRequest,
+        schedule: &mut RegistrationSchedule,
+        confirmed: bool,
+    ) -> Result<(), NodeError> {
+        let my_multiaddr = self
+            .wait_for_listen_addr(registration::LISTEN_ADDR_WAIT)
+            .await
+            .ok_or_else(|| {
+                NodeError::Internal(format!(
+                    "no libp2p listen address after {:?}",
+                    registration::LISTEN_ADDR_WAIT
+                ))
+            })?;
+        let closed = || NodeError::Internal("swarm command channel closed".into());
+        if !confirmed {
+            for addr in servers
+                .iter()
+                .filter(|a| !registration::is_self_address(a, Some(&my_multiaddr)))
+            {
+                cmd_tx
+                    .send(SwarmCommand::Dial { addr: addr.clone() })
+                    .map_err(|_| closed())?;
             }
         }
-        let record = match serde_json::to_vec(&peer_record) {
-            Ok(v) => kad::Record {
-                key: key.clone(),
-                value: v,
-                publisher: Some(peer_id),
-                expires: None,
-            },
-            Err(e) => {
-                tracing::warn!("failed to serialize peer record for refresh: {e}");
-                return;
-            }
-        };
-        let _ = cmd_tx.send(SwarmCommand::PutRecord { key, record });
-        let tbid_hex = tbid.to_hex();
-        let tbid_key = kad::RecordKey::new(&format!("/foretias/{ns}/tbid/{tbid_hex}/v1"));
-        let tbid_record = kad::Record {
-            key: tbid_key.clone(),
-            value: serde_json::to_vec(&peer_record).unwrap_or_default(),
-            publisher: Some(peer_id),
-            expires: None,
-        };
-        let _ = cmd_tx.send(SwarmCommand::PutRecord {
-            key: tbid_key,
-            record: tbid_record,
-        });
-        tracing::debug!(component = "communerd", peer = %peer_id, "communerd: self-registration refreshed");
+        cmd_tx.send(SwarmCommand::Bootstrap).map_err(|_| closed())?;
+        // D8: every registered family provides the registry key; each
+        // provider's own record is then fetched by its per-peer key.
+        cmd_tx
+            .send(SwarmCommand::GetProviders {
+                key: req.registry_key(),
+            })
+            .map_err(|_| closed())?;
+        if self
+            .connection_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            // A PUT with no connected peer always fails quorum; wait for a dial
+            // to land (or a peer to dial us) instead of logging a failure.
+            tracing::debug!(
+                component = "communerd",
+                "communerd: no libp2p connections yet; deferring self-registration"
+            );
+            return Ok(());
+        }
+        if req.can_register() && schedule.should_put(confirmed) {
+            let record = req.signed_record(
+                peer_id,
+                &my_multiaddr,
+                registration::registered_at(self.clock.as_ref()),
+            )?;
+            registration::put_registration(cmd_tx, req, &record, peer_id)?;
+            schedule.put_issued();
+            tracing::info!(component = "communerd", peer = %peer_id, multiaddr = %my_multiaddr, "communerd: self-registration published");
+        }
+        Ok(())
+    }
+
+    /// TBIDs that have a signature-validated DHT registration in the local
+    /// index. Used by Calendar to pick mutual-attestation targets.
+    pub fn discovered_tbids(&self) -> Vec<Tbid> {
+        self.tbid_index
+            .read()
+            .keys()
+            .filter_map(|hex| Tbid::from_hex(hex).ok())
+            .collect()
     }
 
     pub fn lookup_tbid_cached(&self, tbid_hex: &str) -> Option<PeerRegistrationRecord> {
         self.tbid_index.read().get(tbid_hex).cloned()
+    }
+
+    /// Test hook: index `record` as if it had passed `validate_peer_registration`.
+    #[cfg(test)]
+    pub(crate) fn index_verified_registration_for_test(&self, record: PeerRegistrationRecord) {
+        self.tbid_index.write().insert(record.tbid.clone(), record);
     }
 
     pub async fn lookup_tbid(
@@ -1690,6 +1777,29 @@ impl communerdette::CommunerdetteHost for Communerd {
         }
     }
 
+    async fn host_execute_latest_calendar_slice(
+        &self,
+        peer: &PeerAddr,
+        target_tbid: &str,
+        count: u64,
+    ) -> Result<Vec<ChrononRecord>, TransportError> {
+        if peer.peer_id.is_some() && self.p2p_cmd_tx().is_some() {
+            match self
+                .libp2p_transport
+                .get_latest_calendar_slice(peer, target_tbid, count)
+                .await
+            {
+                Ok(r) => return Ok(r),
+                Err(e) => {
+                    tracing::debug!(%peer, ?e, "communerdette: libp2p latest slice failed, falling back");
+                }
+            }
+        }
+        self.transport
+            .get_latest_calendar_slice(peer, target_tbid, count)
+            .await
+    }
+
     async fn host_execute_channel_bind_challenge(
         &self,
         peer: &PeerAddr,
@@ -1723,6 +1833,10 @@ impl communerdette::CommunerdetteHost for Communerd {
             len = signed_bytes.len(),
             "communerd: probity report published (stub)"
         );
+    }
+
+    fn host_chain_anchors(&self) -> Option<Arc<chain_anchor::ChainAnchorCache>> {
+        Some(Arc::clone(&self.chain_anchors))
     }
 }
 
@@ -2072,6 +2186,156 @@ mod tests {
         assert!(
             cb.events().is_empty(),
             "cleared callback must not receive events"
+        );
+    }
+
+    // ── Local Swarm Enablement R2/R6: discovery admission ───────────────────
+
+    /// Signed registration value for a fresh TBID, as Chronomatter signs it.
+    fn signed_peer_value(peer_id: &libp2p::PeerId, rpc: &str) -> (Tbid, Vec<u8>) {
+        let (tbid, secret) =
+            foretias_core::foretias::types::TbidSecret::generate().expect("tbid keypair");
+        let mut record = PeerRegistrationRecord::new(
+            peer_id.to_string(),
+            tbid.to_hex(),
+            "/ip4/127.0.0.1/tcp/47380".to_string(),
+            rpc.to_string(),
+            1_000_000_000,
+            1,
+            vec![PeerCapability::AttestWilling],
+        );
+        let sig = secret.sign(&record.canonical_payload()).expect("tbid sign");
+        record.set_signature(sig.as_bytes()[..64].to_vec());
+        (tbid, serde_json::to_vec(&record).expect("serialize"))
+    }
+
+    #[test]
+    fn chronomatter_signed_registration_is_accepted_under_its_key() {
+        let communerd = Communerd::new(make_config());
+        let crypto = communerd.crypto_server();
+        let peer = libp2p::PeerId::random();
+        let (tbid, value) = signed_peer_value(&peer, "127.0.0.1:47381");
+        let record = registration::accept_peer_record(&value, &peer, crypto.as_ref(), None)
+            .expect("TBID-owner-signed record accepted");
+        assert_eq!(record.tbid(), tbid.to_hex());
+    }
+
+    fn kad_record(key: &kad::RecordKey, value: Vec<u8>) -> kad::Record {
+        kad::Record {
+            key: key.clone(),
+            value,
+            publisher: None,
+            expires: None,
+        }
+    }
+
+    /// D8 regression: malformed, oversized, unsigned and replayed records must
+    /// never stop the long-lived DHT event loop; later valid records still land.
+    #[tokio::test]
+    async fn hostile_registration_records_do_not_stop_the_dht_loop() {
+        let communerd = Communerd::new(make_config());
+        let ns = communerd.namespace();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let loop_task = tokio::spawn(Communerd::gossip_event_loop(GossipLoopConfig::new(
+            rx,
+            None,
+            Arc::clone(&communerd.probity_store),
+            communerd.crypto_server(),
+            Arc::clone(&communerd.clock),
+            None,
+            communerd.peer_pool.clone(),
+            Arc::clone(&communerd.tbid_index),
+            Arc::clone(&communerd.pending_lookups),
+            Arc::clone(&communerd.pending_family_lookups),
+            communerd.clone(),
+        )));
+
+        let attacker = libp2p::PeerId::random();
+        let victim = libp2p::PeerId::random();
+        let (victim_tbid, victim_value) = signed_peer_value(&victim, "127.0.0.1:47382");
+        let mut unsigned: PeerRegistrationRecord =
+            serde_json::from_slice(&signed_peer_value(&attacker, "127.0.0.1:47383").1)
+                .expect("decode");
+        unsigned.set_signature(Vec::new());
+        let attacker_key = registration::peer_record_key(&ns, &attacker);
+        let hostile = vec![
+            kad_record(&attacker_key, Vec::new()),
+            kad_record(&attacker_key, b"\xff\x00 not json".to_vec()),
+            kad_record(&attacker_key, vec![b'['; 64 * 1024]),
+            kad_record(
+                &attacker_key,
+                serde_json::to_vec(&unsigned).expect("encode"),
+            ),
+            // A victim's valid record replayed under the attacker's key.
+            kad_record(&attacker_key, victim_value.clone()),
+        ];
+        tx.send(NetworkEvent::RecordRetrieved {
+            key: attacker_key.clone(),
+            records: hostile,
+        })
+        .expect("loop alive");
+        // Records under a key of no recognised shape are ignored too.
+        tx.send(NetworkEvent::RecordRetrieved {
+            key: kad::RecordKey::new(&"/foretias/x/peer/garbage/v1"),
+            records: vec![kad_record(&attacker_key, victim_value.clone())],
+        })
+        .expect("loop alive");
+        let (good_tbid, good_value) = signed_peer_value(&victim, "127.0.0.1:47382");
+        let victim_key = registration::peer_record_key(&ns, &victim);
+        tx.send(NetworkEvent::RecordRetrieved {
+            key: victim_key.clone(),
+            records: vec![kad_record(&victim_key, good_value)],
+        })
+        .expect("loop alive after hostile records");
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while communerd.discovered_tbids().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!loop_task.is_finished(), "DHT event loop must keep running");
+        assert_eq!(
+            communerd.discovered_tbids(),
+            vec![good_tbid],
+            "only the valid record under its own key is admitted"
+        );
+        assert_ne!(victim_tbid, good_tbid);
+        drop(tx);
+        loop_task
+            .await
+            .expect("loop exits cleanly when the swarm closes");
+    }
+
+    #[tokio::test]
+    async fn max_discovered_peers_caps_pool_growth() {
+        let communerd = Communerd::new(make_config()); // pool seeded with 1 peer
+        communerd
+            .max_discovered_peers
+            .store(2, std::sync::atomic::Ordering::Relaxed);
+        let pool = communerd.peer_pool.clone();
+        let addr = |rpc: &str| PeerAddr {
+            json_rpc: rpc.to_string(),
+            peer_id: None,
+            last_seen_ns: 0,
+        };
+        assert_eq!(
+            communerd
+                .admit_discovered(&pool, &addr("127.0.0.1:6101"))
+                .await,
+            Admission::New
+        );
+        pool.add_peer(addr("127.0.0.1:6101")).await;
+        assert_eq!(
+            communerd
+                .admit_discovered(&pool, &addr("127.0.0.1:6102"))
+                .await,
+            Admission::AtCapacity,
+            "pool at cap must not grow"
+        );
+        assert_eq!(
+            communerd
+                .admit_discovered(&pool, &addr("127.0.0.1:6101"))
+                .await,
+            Admission::Known
         );
     }
 }

@@ -142,62 +142,43 @@ async fn start_server_with_task_queue() -> (
 
 // ── tests ────────────────────────────────────────────────────────────────────
 
+/// HTTP JSON-RPC is unauthenticated, so it can never satisfy §5.4 step 1
+/// (requester TBID = connection's authenticated TBID): `stamp_my_chronon` and
+/// `stamp_my_chronon_block` are refused and nothing is queued. The accepted
+/// (libp2p-bound) case is covered by `tests/requester_binding.rs`.
 #[tokio::test]
-async fn stamp_my_chronon_queues_task() {
-    let (http_addr, _server, handle) = start_server_with_task_queue().await;
+async fn stamp_my_chronon_over_http_is_refused() {
+    let (http_addr, server, handle) = start_server_with_task_queue().await;
 
-    let resp = jsonrpc_call(
-        &http_addr,
-        "stamp_my_chronon",
-        serde_json::json!({
-            "requester_tbid": sample_tbid_hex(),
-            "chronon_number": 42,
-        }),
-    )
-    .await;
+    for (method, params) in [
+        (
+            "stamp_my_chronon",
+            serde_json::json!({"requester_tbid": sample_tbid_hex(), "chronon_number": 42}),
+        ),
+        (
+            "stamp_my_chronon_block",
+            serde_json::json!({"requester_tbid": sample_tbid_hex(), "epoch_number": 7}),
+        ),
+    ] {
+        let resp = jsonrpc_call(&http_addr, method, params).await;
+        let error = resp
+            .get("error")
+            .filter(|e| !e.is_null())
+            .unwrap_or_else(|| panic!("{method} over HTTP must be refused, got {resp}"));
+        assert_eq!(
+            error.get("code").and_then(|v| v.as_i64()),
+            Some(i64::from(
+                foretias_server::server::jsonrpc::REQUESTER_NOT_BOUND
+            )),
+            "{method}: {error}"
+        );
+    }
 
-    // Expect success: { "result": { "status": "queued" } }
-    assert!(
-        resp.get("error").is_none() || resp["error"].is_null(),
-        "stamp_my_chronon should succeed, got error: {:?}",
-        resp.get("error")
-    );
-    let result = resp.get("result").expect("response missing 'result' field");
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
-        result.get("status").and_then(|v| v.as_str()),
-        Some("queued"),
-        "expected {{\"status\": \"queued\"}}, got: {}",
-        result
-    );
-
-    handle.abort();
-}
-
-#[tokio::test]
-async fn stamp_my_chronon_block_queues_task() {
-    let (http_addr, _server, handle) = start_server_with_task_queue().await;
-
-    let resp = jsonrpc_call(
-        &http_addr,
-        "stamp_my_chronon_block",
-        serde_json::json!({
-            "requester_tbid": sample_tbid_hex(),
-            "epoch_number": 7,
-        }),
-    )
-    .await;
-
-    assert!(
-        resp.get("error").is_none() || resp["error"].is_null(),
-        "stamp_my_chronon_block should succeed, got error: {:?}",
-        resp.get("error")
-    );
-    let result = resp.get("result").expect("response missing 'result' field");
-    assert_eq!(
-        result.get("status").and_then(|v| v.as_str()),
-        Some("queued"),
-        "expected {{\"status\": \"queued\"}}, got: {}",
-        result
+        server.calendar().attestation_stats().attempted,
+        0,
+        "refused requests must not queue an attestation"
     );
 
     handle.abort();
@@ -238,4 +219,141 @@ async fn stamp_my_chronon_invalid_tbid() {
     );
 
     handle.abort();
+}
+
+// ── Local Swarm Enablement R4: production wiring + scheduling ───────────────
+
+fn communerd_config(every_n_chronons: u64) -> foretias_core::config::CommunerdConfig {
+    foretias_core::config::CommunerdConfig {
+        mutual_attest: foretias_core::config::MutualAttestConfig {
+            peers: vec![],
+            every_n_chronons,
+            request_timeout_secs: 2,
+        },
+        ..Default::default()
+    }
+}
+
+/// Regression for R4: `start_daemon_arc` used to start the worker pool with
+/// `None` Communerd/Chronomatter, so every attestation handler skipped.
+/// It must wire both handles and take the period from the Communerd config
+/// (`--mutually-attest-every-chronons`).
+#[tokio::test]
+async fn production_pool_is_wired_for_attestation() {
+    use foretias_server::server::TimeFamilyServer;
+
+    let addr = format!("127.0.0.1:{}", find_available_port());
+    let server = Arc::new(
+        TimeFamilyServer::new(&addr, 100_000_000)
+            .expect("server")
+            .with_communerd(communerd_config(3)),
+    );
+    assert!(!server.calendar().attestation_wired());
+
+    server.start_daemon_arc();
+
+    assert!(
+        server.calendar().attestation_wired(),
+        "worker pool must hold Communerd + Chronomatter handles"
+    );
+    assert_eq!(server.calendar().attestation_every_n_chronons(), 3);
+    server.stop_daemon_arc();
+}
+
+struct StaticTargets(Vec<foretias_core::foretias::types::Tbid>);
+
+impl foretias_server::calendar::AttestationTargets for StaticTargets {
+    fn attestation_candidates(&self) -> Vec<foretias_core::foretias::types::Tbid> {
+        self.0.clone()
+    }
+}
+
+/// End-to-end R4 recording: three in-process servers over real TCP attest
+/// each other every chronon; each calendar must record >= 1 external
+/// attestation.
+///
+/// BLOCKED (2026-12-15). Observed: every run fails at step 2 with
+/// `TBID <hex> not found in DHT` (cause 1). Causes 2-5 are from code reading
+/// and would surface once cause 1 is fixed:
+/// 1. TBID routing: `CommunerdetteLine` resolves a TBID only through the DHT
+///    TBID index, which in-process servers without `enable_p2p` + working
+///    registration (Stream A, R2) never populate.
+/// 2. `get_chronon(u64::MAX)` ("latest") is not honored by
+///    `handle_get_calendar_slice` (it filters `>= start`, so the slice is
+///    empty).
+/// 3. (Resolved, D1 Stream G.) A lone mid-chain record (step 2's "latest",
+///    `execute_stamp`'s tick fetch for k > 1) is now anchored: Communerdette
+///    walks the chain from genesis or from a cached authenticated checkpoint
+///    (`communerd/chain_anchor.rs`).
+/// 4. (Resolved, R9 Stream E.) A stamp at chronon k produces record k and is
+///    signed by k's key; the recording path now fetches exactly k. A racing
+///    stamp and daemon tick could drop a record (Calendar append rejects
+///    out-of-order records); Chronomatter production is now serialized.
+/// 5. `inspect-attestations` re-verifies each attestation against the
+///    serialized local tick, not against what was actually stamped.
+#[tokio::test]
+#[ignore = "blocked: this in-process harness never DHT-registers, so TBID routing finds no owner (\"TBID … not found in DHT\"); D1 anchoring is resolved — production attestation is covered by swarm_cli stage (c)"]
+async fn scheduled_attestation_records_external_attestation() {
+    use foretias_server::server::TimeFamilyServer;
+
+    // Surface the failing step: RUST_LOG=foretias_server::calendar=warn
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+
+    let servers: Vec<Arc<TimeFamilyServer>> = (0..3)
+        .map(|_| {
+            let addr = format!("127.0.0.1:{}", find_available_port());
+            Arc::new(
+                TimeFamilyServer::new(&addr, 100_000_000)
+                    .expect("server")
+                    .with_communerd(communerd_config(1)),
+            )
+        })
+        .collect();
+    let handles: Vec<_> = servers
+        .iter()
+        .map(|s| {
+            s.start_daemon_arc();
+            Arc::clone(s).start().expect("start TCP")
+        })
+        .collect();
+    let tbids: Vec<_> = servers.iter().map(|s| s.tbid()).collect();
+    for s in &servers {
+        let own = s.tbid();
+        let others = tbids.iter().copied().filter(|t| *t != own).collect();
+        s.calendar()
+            .enable_mutual_attestation(1, Arc::new(StaticTargets(others)));
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let all_recorded = || {
+        servers
+            .iter()
+            .all(|s| s.calendar().attestation_stats().recorded >= 1)
+    };
+    while !all_recorded() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    for s in &servers {
+        let stats = s.calendar().attestation_stats();
+        let recorded_in_calendar: usize = s
+            .calendar()
+            .inner()
+            .read()
+            .ticks()
+            .iter()
+            .map(|t| t.external_attestations().len())
+            .sum();
+        assert!(
+            stats.recorded >= 1 && recorded_in_calendar >= 1,
+            "no external attestation recorded: {stats:?}"
+        );
+    }
+    for (s, h) in servers.iter().zip(handles) {
+        s.stop_daemon_arc();
+        h.abort();
+    }
 }

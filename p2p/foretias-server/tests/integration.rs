@@ -811,6 +811,7 @@ async fn test_libp2p_direct_rpc() {
     impl CommunerdRpcHandler for EchoRpcHandler {
         async fn handle(
             &self,
+            _peer: libp2p::PeerId,
             method: &str,
             params: serde_json::Value,
         ) -> Result<serde_json::Value, TransportError> {

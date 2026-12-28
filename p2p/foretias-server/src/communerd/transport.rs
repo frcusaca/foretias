@@ -51,6 +51,15 @@ pub fn select_transport(peer: &PeerAddr) -> TransportKind {
     }
 }
 
+/// `get_calendar_slice` params asking for `target_tbid`'s newest `count` records.
+pub(crate) fn latest_slice_params(target_tbid: &str, count: u64) -> serde_json::Value {
+    serde_json::json!({
+        "latest": true,
+        "count": count,
+        "tbid": target_tbid,
+    })
+}
+
 /// PeerTransport — abstract P2P communication.
 ///
 /// NOTE: The legacy `stamp` method was removed in Phase 10.
@@ -73,6 +82,17 @@ pub trait PeerTransport: Send + Sync {
         count: u64,
     ) -> Result<Vec<ChrononRecord>, TransportError>;
 
+    /// Ask `peer` for the newest `count` records of `target_tbid`'s own calendar.
+    ///
+    /// Sends `get_calendar_slice` with `latest: true` and `tbid`; a server that
+    /// does not own `target_tbid` refuses rather than proxying.
+    async fn get_latest_calendar_slice(
+        &self,
+        peer: &PeerAddr,
+        target_tbid: &str,
+        count: u64,
+    ) -> Result<Vec<ChrononRecord>, TransportError>;
+
     async fn ping(&self, peer: &PeerAddr) -> Result<(), TransportError>;
 
     /// Send a channel_bind_challenge request (Phase 12.0).
@@ -83,4 +103,17 @@ pub trait PeerTransport: Send + Sync {
         channel_id: &str,
         requester_tbid_hex: &str,
     ) -> Result<serde_json::Value, TransportError>;
+}
+
+#[cfg(test)]
+mod latest_params_tests {
+    use super::*;
+
+    #[test]
+    fn latest_slice_params_name_target_tbid() {
+        let p = latest_slice_params("abcd", 1);
+        assert_eq!(p["latest"], serde_json::Value::Bool(true));
+        assert_eq!(p["count"], serde_json::Value::from(1u64));
+        assert_eq!(p["tbid"], serde_json::Value::from("abcd"));
+    }
 }

@@ -8,12 +8,25 @@ use crate::foretias::tick::{ChrononRecord, ForetisRecord};
 use crate::foretias::types::{Message, TickNumber};
 
 pub trait TickObserver: Send + Sync {
+    /// Called for every chronon record Chronomatter produces, whether the
+    /// clock (daemon tick) or a stamp (R9: a stamp mints its own chronon)
+    /// produced it.
     fn on_tick_advance(
         &self,
         chronon_number: TickNumber,
         public_key: &[u8],
         tick_record: &ChrononRecord,
     );
+
+    /// Called after [`Self::on_tick_advance`] for a chronon produced by the
+    /// clock (Chronomatter's daemon tick), never for one minted by a stamp.
+    ///
+    /// Periodic work defined in chronons of wall-clock time — mutual
+    /// attestation every `every_n_chronons` — belongs here. Counting
+    /// stamp-minted chronons instead lets stamps, including those requested by
+    /// peers, schedule more periodic work, which in turn stamps again: a
+    /// feedback loop (LOCAL_SWARM_ENABLEMENT Stream I).
+    fn on_clock_chronon(&self, _chronon_number: TickNumber) {}
 }
 
 pub trait Attester: Send + Sync {

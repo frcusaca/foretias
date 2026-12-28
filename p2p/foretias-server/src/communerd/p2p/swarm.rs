@@ -25,8 +25,11 @@ use tokio::sync::mpsc;
 
 #[async_trait]
 pub trait CommunerdRpcHandler: Send + Sync {
+    /// Handle one inbound request from `peer`, whose PeerId libp2p-noise
+    /// authenticated on this connection.
     async fn handle(
         &self,
+        peer: PeerId,
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, TransportError>;
@@ -147,6 +150,24 @@ pub enum SwarmCommand {
     },
 }
 
+/// Describe a failed `listen_on` with the address and the OS error.
+///
+/// libp2p's `TransportError::Other` displays as an empty string — the OS error
+/// is only reachable as the error's source — so formatting it with `{e}` gave
+/// operators `failed to start libp2p swarm: internal error: ` and nothing else.
+fn listen_error(
+    addr: &libp2p::Multiaddr,
+    err: &libp2p::TransportError<std::io::Error>,
+) -> NodeError {
+    let cause = match err {
+        libp2p::TransportError::MultiaddrNotSupported(unsupported) => {
+            format!("multiaddr not supported by the TCP transport: {unsupported}")
+        }
+        libp2p::TransportError::Other(io) => io.to_string(),
+    };
+    NodeError::Internal(format!("libp2p cannot listen on {addr}: {cause}"))
+}
+
 /// Build and spawn a libp2p swarm.
 pub async fn build_and_spawn_swarm(
     listen: Option<libp2p::Multiaddr>,
@@ -173,10 +194,17 @@ pub async fn build_and_spawn_swarm(
         })
         .build();
 
+    // Kademlia defaults to auto mode, which stays in client mode until an
+    // external address is confirmed (needs AutoNAT, absent here). A client-mode
+    // node neither serves records nor is added to peers' routing tables, so
+    // DHT registration/discovery can never work on a local or LAN swarm.
+    // Every foretias node is a full DHT participant: force server mode.
+    swarm.behaviour_mut().kad.set_mode(Some(kad::Mode::Server));
+
     if let Some(listen_addr) = listen {
         swarm
-            .listen_on(listen_addr)
-            .map_err(|e| NodeError::Internal(format!("{e}")))?;
+            .listen_on(listen_addr.clone())
+            .map_err(|e| listen_error(&listen_addr, &e))?;
     }
 
     // Subscribe to probity topic
@@ -305,8 +333,14 @@ async fn swarm_loop(
                             }
                         };
                         let topic = heartbeat_topic(&namespace);
-                        if let Err(e) = swarm.behaviour_mut().gossip.publish(topic, bytes) {
-                            tracing::warn!("failed to publish heartbeat: {e}");
+                        match swarm.behaviour_mut().gossip.publish(topic, bytes) {
+                            Ok(_) => {}
+                            // Expected while no peer has joined the topic yet
+                            // (fires every heartbeat): DEBUG, not WARN (R6).
+                            Err(gossipsub::PublishError::NoPeersSubscribedToTopic) => {
+                                tracing::debug!("heartbeat not published: no peers subscribed yet");
+                            }
+                            Err(e) => tracing::warn!("failed to publish heartbeat: {e}"),
                         }
                     }
                     Some(SwarmCommand::PutRecord { key, record }) => {
@@ -398,6 +432,12 @@ async fn swarm_loop(
                                 tracing::debug!(peer = %peer_id, "libp2p identify sent");
                             }
                             identify::Event::Received { peer_id, info, .. } => {
+                                // Inbound connections carry no dialable address for
+                                // the remote; its identify listen addrs make it
+                                // reachable through the DHT routing table.
+                                for addr in &info.listen_addrs {
+                                    swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+                                }
                                 let _ = tx.send(NetworkEvent::Identified {
                                     peer_id,
                                     info: Box::new(info.clone()),
@@ -458,7 +498,8 @@ async fn swarm_loop(
                                            key: k,
                                            error: e.to_string(),
                                        });
-                                       tracing::warn!(?e, "DHT: PutRecord failed");
+                                       // Communerd logs the failure at WARN with its key.
+                                       tracing::debug!(?e, "DHT: PutRecord failed");
                                    }
                                }
                                kad::QueryResult::GetRecord(Err(e)) => {
@@ -466,15 +507,12 @@ async fn swarm_loop(
                                        tracing::warn!(?e, key = ?key.to_vec(), "DHT: GetRecord query failed");
                                    }
                                }
-                                kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { providers, .. })) => {
-                                    for peer_id in providers {
-                                        let addresses = vec![];
-                                        let _ = tx.send(NetworkEvent::DhtPeerDiscovered {
-                                            peer_id,
-                                            addresses,
-                                        });
-                                        tracing::info!(peer = %peer_id, "DHT: discovered peer via providers");
-                                    }
+                                kad::QueryResult::GetProviders(Ok(kad::GetProvidersOk::FoundProviders { key, providers })) => {
+                                    tracing::debug!(count = providers.len(), "DHT: providers found");
+                                    let _ = tx.send(NetworkEvent::ProvidersFound {
+                                        key,
+                                        providers: providers.into_iter().collect(),
+                                    });
                                 }
                                  other => {
                                      tracing::trace!("unhandled libp2p event: {other:?}");
@@ -503,7 +541,7 @@ async fn swarm_loop(
                                                   let tx = inbound_res_tx.clone();
                                                   pending_inbound.insert(request_id, (channel, peer));
                                                   tokio::spawn(async move {
-                                                          let bytes = match h.handle(&method, params).await {
+                                                          let bytes = match h.handle(peer, &method, params).await {
                                                           Ok(result) => match serde_json::to_vec(&result) {
                                                               Ok(b) => b,
                                                               Err(e) => {
@@ -617,5 +655,24 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(2), init.events.recv()).await;
         assert!(!init.local_peer_id.to_string().is_empty());
         init.task.abort();
+    }
+
+    /// Stream I regression: a failed libp2p bind used to surface as
+    /// `internal error: ` (libp2p's `TransportError::Other` displays as an
+    /// empty string). The error must name the address and the OS error.
+    #[tokio::test]
+    async fn listen_bind_failure_names_address_and_os_error() {
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind probe port");
+        let port = occupied.local_addr().expect("probe addr").port();
+        let listen: libp2p::Multiaddr = format!("/ip4/127.0.0.1/tcp/{port}").parse().unwrap();
+        let Err(err) = build_and_spawn_swarm(Some(listen), vec![], "mainnet", None, None).await
+        else {
+            panic!("listening on an occupied port must fail");
+        };
+        let msg = err.to_string();
+        assert!(msg.contains(&format!("/ip4/127.0.0.1/tcp/{port}")), "{msg}");
+        // std prints every OS error as "<description> (os error N)".
+        assert!(msg.contains("os error"), "OS error missing: {msg}");
+        assert!(!msg.trim_end().ends_with(':'), "empty cause: {msg}");
     }
 }

@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use foretias_core::clock::{Clock, SystemClock};
 use foretias_core::crypto_server::CryptoServer;
 use foretias_core::error::NodeError;
+use foretias_core::foretias::chain_walk::{ChainWalkError, WalkFailure};
 use foretias_core::foretias::clean_auth::{
     CleanAuthError, CleanAuthenticated, UnverifiedSignatureEnvelope,
 };
@@ -35,6 +36,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::Duration as TokioDuration;
 use tokio_util::sync::CancellationToken;
 
+use super::chain_anchor::ChainAnchorCache;
 use super::transport::{PeerAddr, TransportError};
 use super::PeerRegistrationRecord;
 
@@ -77,6 +79,13 @@ pub(crate) trait CommunerdetteHost: Send + Sync {
         tick_start: u64,
         count: u64,
     ) -> Result<Vec<ChrononRecord>, TransportError>;
+    /// Ask `peer` for the newest `count` records of `target_tbid`'s own calendar.
+    async fn host_execute_latest_calendar_slice(
+        &self,
+        peer: &PeerAddr,
+        target_tbid: &str,
+        count: u64,
+    ) -> Result<Vec<ChrononRecord>, TransportError>;
     /// Execute a channel_bind_challenge RPC (Phase 12.0).
     async fn host_execute_channel_bind_challenge(
         &self,
@@ -95,6 +104,13 @@ pub(crate) trait CommunerdetteHost: Send + Sync {
     ) -> Result<Vec<u8>, String>;
     /// Publish a signed ProbityReportRecord via gossip (Phase 13.1).
     fn host_publish_probity_report(&self, signed_bytes: Vec<u8>);
+    /// Per-TBID authenticated chain checkpoints shared by every line (D1).
+    ///
+    /// `None` (the default) means nothing is cached: every fetch walks the
+    /// target's chain from genesis — correct, only slower.
+    fn host_chain_anchors(&self) -> Option<Arc<ChainAnchorCache>> {
+        None
+    }
 }
 
 /// Evidence level for a TBID-to-transport binding.
@@ -985,6 +1001,35 @@ pub enum CommunerdetteError {
     BindingInsufficient(String),
     #[error("node error: {0}")]
     Node(#[from] NodeError),
+    /// The target TBID signed two different records for one chronon: a fetched
+    /// record conflicts with one already authenticated. Fails closed.
+    #[error("equivocation by TBID {tbid} at chronon {chronon}")]
+    Equivocation { tbid: String, chronon: u64 },
+}
+
+impl From<ChainWalkError> for CommunerdetteError {
+    fn from(e: ChainWalkError) -> Self {
+        match e {
+            ChainWalkError::TbidMismatch { expected, actual } => {
+                Self::TbidMismatch { expected, actual }
+            }
+            ChainWalkError::Rejected { source, .. } => Self::CleanAuth(source),
+            ChainWalkError::Equivocation { tbid, chronon } => Self::Equivocation { tbid, chronon },
+            // Structural, Truncated, OversizedPage (and any future variant):
+            // the reply cannot serve as evidence.
+            other => Self::Structural(other.to_string()),
+        }
+    }
+}
+
+impl From<WalkFailure<TransportError>> for CommunerdetteError {
+    fn from(e: WalkFailure<TransportError>) -> Self {
+        match e {
+            WalkFailure::Fetch(transport) => Self::Transport(transport),
+            WalkFailure::Chain(chain) => chain.into(),
+            other => Self::Structural(other.to_string()),
+        }
+    }
 }
 
 /// Phase 5.2: Queue wrapper, awaiting queue worker.
@@ -1112,6 +1157,17 @@ impl CommunerdetteExecutor {
             .await
     }
 
+    /// Ask the target TBID's owner for its newest record (`latest: true`).
+    async fn do_latest_calendar_slice(
+        &self,
+        peer: &PeerAddr,
+    ) -> Result<Vec<ChrononRecord>, TransportError> {
+        let tbid_hex = self.target_tbid.to_hex();
+        self.host
+            .host_execute_latest_calendar_slice(peer, &tbid_hex, 1)
+            .await
+    }
+
     /// Phase 12.0: Channel-bind challenge, awaiting channel-bind integration.
     #[allow(dead_code)]
     async fn do_channel_bind_challenge(
@@ -1148,59 +1204,31 @@ impl CommunerdetteExecutor {
             .await
     }
 
-    /// Run Take 3 inbound gate for a vector of ChrononRecords.
+    /// The shared checkpoint cache, or a fresh one (walk from genesis) when the
+    /// host keeps none.
+    fn anchors(&self) -> Arc<ChainAnchorCache> {
+        self.host.host_chain_anchors().unwrap_or_default()
+    }
+
+    /// Take 3 gate for a self-contained slice that starts at genesis.
     ///
-    /// For each record: parse as UnverifiedSignatureEnvelope<ChrononRecord>, verify TBID matches,
-    /// then run verify(crypto, prev) for chain verification.
+    /// Test helper: production fetches go through [`ChainAnchorCache`], which
+    /// walks from genesis or from an authenticated checkpoint.
+    #[cfg(test)]
     fn gate_chronon_records(
         &self,
         records: Vec<ChrononRecord>,
     ) -> Result<Vec<CleanAuthenticated<ChrononRecord>>, CommunerdetteError> {
-        let target_tbid = self.target_tbid;
-        let crypto = &*self.crypto;
-        let mut authenticated = Vec::new();
-
-        for (idx, record) in records.into_iter().enumerate() {
-            let unprocessed = UnverifiedSignatureEnvelope::<ChrononRecord>::from_parsed(record);
-
-            // Structural validation
-            if unprocessed.chronon_number() == &0 || unprocessed.public_key().is_empty() {
-                return Err(CommunerdetteError::Structural(
-                    "chronon_number == 0 or empty public_key".into(),
-                ));
-            }
-
-            // TBID match
-            if *unprocessed.tbid() != target_tbid {
-                return Err(CommunerdetteError::TbidMismatch {
-                    expected: target_tbid.to_hex(),
-                    actual: unprocessed.tbid().to_hex(),
-                });
-            }
-
-            // Chain verification via Take 3
-            let prev = authenticated.last();
-            let ca = if idx == 0 {
-                // First record: genesis verification (tick 1) or standalone
-                unprocessed
-                    .verify(crypto, None)
-                    .map_err(CommunerdetteError::CleanAuth)?
-            } else {
-                // Subsequent: chain verify against previous
-                unprocessed
-                    .into_clean_authenticated(crypto, prev.expect("idx > 0 implies prev exists"))
-                    .map_err(CommunerdetteError::CleanAuth)?
-            };
-
-            // TODO(slow-key): if record carries a slow-key signature, verify it here
-            // against target_tbid's slow public key. Reject if signature is present
-            // but invalid. Absence is acceptable. Slow-key verification is currently
-            // only required at channel-binding establishment; see Phase 12.0.
-
-            authenticated.push(ca);
-        }
-
-        Ok(authenticated)
+        let mut walk =
+            foretias_core::foretias::chain_walk::ChainWalk::from_genesis(self.target_tbid);
+        records
+            .into_iter()
+            .map(|record| {
+                walk.advance(&*self.crypto, record)
+                    .cloned()
+                    .map_err(CommunerdetteError::from)
+            })
+            .collect()
     }
 
     /// Run Take 3 inbound gate for a ForetisRecord reply.
@@ -1267,6 +1295,10 @@ impl CommunerdetteExecutor {
 
 impl Communerdette {
     /// Execute get_calendar_slice with Take 3 inbound gate.
+    ///
+    /// The slice is anchored (D1): the target's chain is walked from genesis,
+    /// or from the nearest authenticated checkpoint before `tick_start`, so a
+    /// slice need not start at chronon 1. The whole walk is bounded by `timeout`.
     async fn execute_calendar_slice(
         executor: &CommunerdetteExecutor,
         tick_start: u64,
@@ -1274,31 +1306,72 @@ impl Communerdette {
         timeout: TokioDuration,
     ) -> Result<Vec<CleanAuthenticated<ChrononRecord>>, CommunerdetteError> {
         let peer = executor.resolve_peer().await?;
-
-        let raw = tokio::time::timeout(
-            timeout,
-            executor.do_calendar_slice(&peer, tick_start, count),
-        )
-        .await
-        .map_err(|_| CommunerdetteError::Transport(TransportError::Timeout))??;
-
-        // Run Take 3 inbound gate
-        executor.gate_chronon_records(raw)
+        let anchors = executor.anchors();
+        let walk = anchors.anchored_slice(
+            &*executor.crypto,
+            executor.target_tbid,
+            tick_start,
+            count,
+            |first, n| executor.do_calendar_slice(&peer, first, n),
+        );
+        Ok(tokio::time::timeout(timeout, walk)
+            .await
+            .map_err(|_| CommunerdetteError::Transport(TransportError::Timeout))??)
     }
 
-    /// Execute get_chronon as get_calendar_slice(tick_number, 1) with exactly-one validation.
+    /// Fetch exactly chronon `tick_number` of the target TBID, anchored (D1).
     async fn execute_tick(
         executor: &CommunerdetteExecutor,
         tick_number: u64,
         timeout: TokioDuration,
     ) -> Result<CleanAuthenticated<ChrononRecord>, CommunerdetteError> {
-        let slice = Self::execute_calendar_slice(executor, tick_number, 1, timeout).await?;
-        match slice.into_iter().next() {
-            Some(record) => Ok(record),
-            None => Err(CommunerdetteError::Structural(
-                "empty calendar slice for single tick request".into(),
-            )),
-        }
+        let peer = executor.resolve_peer().await?;
+        let anchors = executor.anchors();
+        let walk = anchors.anchored_chronon(
+            &*executor.crypto,
+            executor.target_tbid,
+            tick_number,
+            |first, n| executor.do_calendar_slice(&peer, first, n),
+        );
+        Ok(tokio::time::timeout(timeout, walk)
+            .await
+            .map_err(|_| CommunerdetteError::Transport(TransportError::Timeout))??)
+    }
+
+    /// Fetch the target TBID's newest chronon through the Take 3 inbound gate.
+    ///
+    /// The owner's reply must hold exactly one record. It is anchored (D1):
+    /// verified as the successor of a checkpoint, or by walking the chain to
+    /// its chronon, where the walked record must equal the reply.
+    async fn execute_latest_chronon(
+        executor: &CommunerdetteExecutor,
+        timeout: TokioDuration,
+    ) -> Result<CleanAuthenticated<ChrononRecord>, CommunerdetteError> {
+        let peer = executor.resolve_peer().await?;
+        let anchors = executor.anchors();
+        let fetch_and_walk = async {
+            let mut raw = executor.do_latest_calendar_slice(&peer).await?;
+            if raw.len() != 1 {
+                return Err(CommunerdetteError::Structural(format!(
+                    "latest-chronon reply must hold exactly one record, got {}",
+                    raw.len()
+                )));
+            }
+            let latest = raw.pop().ok_or_else(|| {
+                CommunerdetteError::Structural("latest-chronon reply is empty".into())
+            })?;
+            Ok(anchors
+                .anchored_latest(
+                    &*executor.crypto,
+                    executor.target_tbid,
+                    latest,
+                    |first, n| executor.do_calendar_slice(&peer, first, n),
+                )
+                .await?)
+        };
+        tokio::time::timeout(timeout, fetch_and_walk)
+            .await
+            .map_err(|_| CommunerdetteError::Transport(TransportError::Timeout))?
     }
 
     /// Execute stamp with full Take 3 inbound gate (Phase 11.1 — spec §11.5).
@@ -1942,6 +2015,31 @@ impl CommunerdetteLine {
         result
     }
 
+    /// Fetch the remote TBID's newest chronon record.
+    ///
+    /// Asks the line's target TBID owner for its own latest record (`latest:
+    /// true`, `tbid` = this line's TBID) and returns it as
+    /// `CleanAuthenticated<ChrononRecord>` after the Take 3 inbound gate.
+    pub async fn get_latest_chronon(
+        &self,
+    ) -> Result<CleanAuthenticated<ChrononRecord>, CommunerdetteError> {
+        let timeout = TokioDuration::from_secs(15);
+        let executor = CommunerdetteExecutor::new(
+            Arc::clone(&self.host),
+            self.target_tbid,
+            Arc::clone(&self.crypto),
+            Arc::clone(&self.clock),
+            None,
+        );
+        let result = Communerdette::execute_latest_chronon(&executor, timeout).await;
+        if result.is_ok() {
+            let now_ns = self.clock.now_ns().unwrap_or(0);
+            let flags = self.inner.liveness_flags();
+            flags.set_last_application_rpc_ns(now_ns);
+        }
+        result
+    }
+
     /// Stamp content on the remote TBID.
     ///
     /// Returns a clean-authenticated ForetisRecord after running the Take 3 inbound gate.
@@ -2315,6 +2413,15 @@ mod tests {
             Err(TransportError::Unsupported("mock".into()))
         }
 
+        async fn host_execute_latest_calendar_slice(
+            &self,
+            _peer: &PeerAddr,
+            _target_tbid: &str,
+            _count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            Err(TransportError::Unsupported("mock".into()))
+        }
+
         async fn host_execute_channel_bind_challenge(
             &self,
             _peer: &PeerAddr,
@@ -2498,6 +2605,109 @@ mod tests {
             .expect("make_test_foretis")
     }
 
+    /// Captures the ChrononRecords a real Chronomatter emits.
+    #[derive(Default)]
+    struct RecordCapture(parking_lot::Mutex<Vec<ChrononRecord>>);
+
+    impl foretias_core::foretias::callbacks::TickObserver for RecordCapture {
+        fn on_tick_advance(
+            &self,
+            _: foretias_core::foretias::types::TickNumber,
+            _: &[u8],
+            record: &ChrononRecord,
+        ) {
+            self.0.lock().push(record.clone());
+        }
+    }
+
+    fn real_chronomatter() -> (
+        foretias_core::chronomatter::Chronomatter,
+        Arc<RecordCapture>,
+    ) {
+        let capture = Arc::new(RecordCapture::default());
+        let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
+            foretias_core::crypto_server::new_software(
+                foretias_core::crypto_server::ForetiasCurve::Ed25519,
+            )
+            .expect("libsodium"),
+        );
+        let cm = foretias_core::chronomatter::Chronomatter::new(
+            1_000_000_000,
+            Arc::clone(&capture) as _,
+            crypto,
+        )
+        .expect("chronomatter");
+        (cm, capture)
+    }
+
+    /// A real chain `[1..=n]` (genesis is TBID dual-key signed, tb_version 1).
+    fn real_chain(n: usize) -> (Tbid, Vec<ChrononRecord>) {
+        let (cm, capture) = real_chronomatter();
+        for _ in 0..n {
+            cm.daemon_tick().expect("tick");
+        }
+        let records = capture.0.lock().clone();
+        (cm.tbid(), records)
+    }
+
+    /// A real stamp made as a Chronomatter's first event, so its producing
+    /// record is the genesis. Returns (tbid, genesis record, stamp reply JSON).
+    fn real_genesis_stamp(content: &[u8]) -> (Tbid, ChrononRecord, serde_json::Value) {
+        let (cm, capture) = real_chronomatter();
+        let stamped = cm.stamp(content.to_vec(), "test".into()).expect("stamp");
+        let record = capture.0.lock()[0].clone();
+        let reply = serde_json::json!({
+            "foretis": stamped.foretis(),
+            "signature": hex::encode(stamped.signature_bytes()),
+            "signature_algorithm": stamped.signature_algorithm(),
+        });
+        (cm.tbid(), record, reply)
+    }
+
+    #[test]
+    fn gate_chronon_records_authenticates_real_chain_from_genesis() {
+        // R8: a slice that starts at genesis authenticates end-to-end.
+        let (tbid, chain) = real_chain(12);
+        let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
+            foretias_core::crypto_server::new_software(
+                foretias_core::crypto_server::ForetiasCurve::Ed25519,
+            )
+            .expect("libsodium"),
+        );
+        let executor = CommunerdetteExecutor::new(
+            Arc::new(MockHost {
+                dht_record: None,
+                cached_record: None,
+                swarm_available: false,
+                local_peer_id: None,
+                namespace: "test".to_string(),
+            }),
+            tbid,
+            crypto,
+            Arc::new(SystemClock),
+            None,
+        );
+        let records = executor
+            .gate_chronon_records(chain.clone())
+            .expect("honest chain from genesis must pass the Take 3 gate");
+        assert_eq!(records.len(), 12);
+
+        // A slice that starts mid-chain still has no anchor (unchanged rule).
+        let mid = executor.gate_chronon_records(chain[1..].to_vec());
+        assert!(matches!(mid, Err(CommunerdetteError::CleanAuth(_))));
+
+        // R8: an unsigned tb_version 0 genesis claiming this TBID is not authenticated.
+        let forged = executor.gate_chronon_records(vec![make_test_chronon_record(&tbid, 1)]);
+        assert!(matches!(
+            forged,
+            Err(CommunerdetteError::CleanAuth(
+                foretias_core::foretias::clean_auth::CleanAuthError::GenesisRejected(
+                    foretias_core::foretias::clean_auth::GenesisRejection::LegacyUnauthenticated
+                )
+            ))
+        ));
+    }
+
     #[test]
     fn gate_chronon_records_rejects_chronon_number_zero() {
         let tbid = Tbid::from_raw([0u8; 96]);
@@ -2617,7 +2827,8 @@ mod tests {
 
     #[test]
     fn gate_chronon_records_returns_clean_authenticated_on_valid_genesis() {
-        let target_tbid = Tbid::from_raw([0u8; 96]);
+        // Real dual-key-signed genesis (a junk-signature fixture no longer passes: R8).
+        let (target_tbid, chain) = real_chain(1);
         let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
             foretias_core::crypto_server::new_software(
                 foretias_core::crypto_server::ForetiasCurve::Ed25519,
@@ -2640,8 +2851,7 @@ mod tests {
             None,
         );
 
-        let record = make_test_chronon_record(&target_tbid, 1);
-        let result = executor.gate_chronon_records(vec![record]);
+        let result = executor.gate_chronon_records(chain);
 
         assert!(result.is_ok());
         let records = result.unwrap();
@@ -3564,6 +3774,8 @@ mod tests {
         dht_record: Option<PeerRegistrationRecord>,
         calendar_response: Mutex<Option<Vec<ChrononRecord>>>,
         stamp_response: Mutex<Option<serde_json::Value>>,
+        /// `(target_tbid, count)` of each latest-slice request.
+        latest_requests: Mutex<Vec<(String, u64)>>,
     }
 
     impl ConfigurableMockHost {
@@ -3572,6 +3784,7 @@ mod tests {
                 dht_record,
                 calendar_response: Mutex::new(None),
                 stamp_response: Mutex::new(None),
+                latest_requests: Mutex::new(Vec::new()),
             }
         }
 
@@ -3625,6 +3838,21 @@ mod tests {
             _tick_start: u64,
             _count: u64,
         ) -> Result<Vec<ChrononRecord>, TransportError> {
+            self.calendar_response
+                .lock()
+                .clone()
+                .ok_or_else(|| TransportError::Unsupported("no calendar response set".into()))
+        }
+
+        async fn host_execute_latest_calendar_slice(
+            &self,
+            _peer: &PeerAddr,
+            target_tbid: &str,
+            count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            self.latest_requests
+                .lock()
+                .push((target_tbid.to_string(), count));
             self.calendar_response
                 .lock()
                 .clone()
@@ -3687,11 +3915,98 @@ mod tests {
         );
     }
 
+    fn latest_fixture(
+        tbid: Tbid,
+        records: Vec<ChrononRecord>,
+    ) -> (Arc<ConfigurableMockHost>, CommunerdetteExecutor) {
+        let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
+            foretias_core::crypto_server::new_software(
+                foretias_core::crypto_server::ForetiasCurve::Ed25519,
+            )
+            .expect("libsodium"),
+        );
+        let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+        let host = Arc::new(ConfigurableMockHost::new(Some(make_record(
+            "peer-1",
+            "127.0.0.1:4002",
+        ))));
+        host.set_calendar_response(records);
+        let executor = CommunerdetteExecutor::new(host.clone(), tbid, crypto, clock, None);
+        (host, executor)
+    }
+
+    #[tokio::test]
+    async fn execute_latest_chronon_asks_target_tbid_and_gates_reply() {
+        // Real dual-key-signed genesis: an unsigned fixture no longer passes the gate (R8).
+        let (tbid, chain) = real_chain(1);
+        let (host, executor) = latest_fixture(tbid, chain);
+        let record = Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5))
+            .await
+            .expect("gated genesis record");
+        assert_eq!(*record.chronon_number(), 1);
+        assert_eq!(
+            *host.latest_requests.lock(),
+            vec![(tbid.to_hex(), 1)],
+            "the request must name the line's own target TBID and ask for one record"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_latest_chronon_rejects_unauthenticated_legacy_genesis() {
+        // R8 through the latest-chronon path: an unsigned tb_version 0 genesis
+        // claiming the target TBID must not become CleanAuthenticated.
+        let tbid = Tbid::from_raw([0u8; 96]);
+        let (_, executor) = latest_fixture(tbid, vec![make_test_chronon_record(&tbid, 1)]);
+        let result =
+            Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5)).await;
+        assert!(
+            matches!(
+                result,
+                Err(CommunerdetteError::CleanAuth(
+                    foretias_core::foretias::clean_auth::CleanAuthError::GenesisRejected(
+                        foretias_core::foretias::clean_auth::GenesisRejection::LegacyUnauthenticated
+                    )
+                ))
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_latest_chronon_rejects_empty_and_multi_record_replies() {
+        let tbid = Tbid::from_raw([0u8; 96]);
+        for records in [
+            vec![],
+            vec![
+                make_test_chronon_record(&tbid, 1),
+                make_test_chronon_record(&tbid, 2),
+            ],
+        ] {
+            let (_, executor) = latest_fixture(tbid, records);
+            let result =
+                Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5)).await;
+            assert!(
+                matches!(result, Err(CommunerdetteError::Structural(_))),
+                "got {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_latest_chronon_rejects_foreign_tbid_record() {
+        let other = Tbid::from_raw([7u8; 96]);
+        let tbid = Tbid::from_raw([0u8; 96]);
+        let (_, executor) = latest_fixture(tbid, vec![make_test_chronon_record(&other, 1)]);
+        let result =
+            Communerdette::execute_latest_chronon(&executor, TokioDuration::from_secs(5)).await;
+        assert!(
+            matches!(result, Err(CommunerdetteError::TbidMismatch { .. })),
+            "got {result:?}"
+        );
+    }
+
     #[tokio::test]
     async fn execute_stamp_produces_clean_authenticated_foretis() {
-        use foretias_core::foretias::types::SignatureAlgorithm;
-
-        let tbid = Tbid::from_raw([0u8; 96]);
         let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
             foretias_core::crypto_server::new_software(
                 foretias_core::crypto_server::ForetiasCurve::Ed25519,
@@ -3701,53 +4016,16 @@ mod tests {
         let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
         let content = b"stamp-test-content" as &[u8];
-        let chronon_number: u64 = 1;
-
-        // v2: sign the postcard-encoded ForetisRecord
-        let content_hash = crypto.sha256(content).expect("sha256");
-
-        let foretis_for_signing = ForetisRecord::builder()
-            .chronon_number(chronon_number)
-            .content_hash(FTByteArray::from(content_hash.bytes))
-            .tbid(tbid)
-            .echo("test".to_string())
-            .tbn("test-tb".to_string())
-            .time_being_reference_time("UE+1000000000ns".to_string())
-            .build()
-            .expect("foretis_for_signing");
-        let sig = crypto
-            .sign_with(
-                &foretis_for_signing.sig_input_bytes(),
-                SignatureAlgorithm::Ed25519,
-            )
-            .expect("sign");
-        let pub_key_bytes = match crypto.public_key() {
-            foretias_core::crypto_server::CryptoPublicKey::Ed25519(k) => k.bytes.to_vec(),
-            _ => panic!("expected Ed25519"),
-        };
-
-        // ChrononRecord whose public_key matches the crypto server — genesis, tb_version=0.
-        let chronon_record = ChrononRecord::builder()
-            .chronon_number(chronon_number)
-            .public_key(FTByteVector::from(pub_key_bytes))
-            .forward_foretis(FTByteVector::from(vec![2u8; 64]))
-            .backward_foretis(FTByteVector::from(vec![3u8; 64]))
-            .aa_nonce(FTByteArray::from([4u8; 16]))
-            .tbid(tbid)
-            .tb_version(0)
-            .build()
-            .expect("chronon_record");
+        // Real stamp made as a Chronomatter's first event: its producing record
+        // is the dual-key-signed genesis, so it passes the R8 genesis gate.
+        let (tbid, chronon_record, reply) = real_genesis_stamp(content);
 
         let host = Arc::new(ConfigurableMockHost::new(Some(make_record(
             "peer-1",
             "127.0.0.1:4002",
         ))));
         host.set_calendar_response(vec![chronon_record]);
-        host.set_stamp_response(serde_json::json!({
-            "foretis": foretis_for_signing,
-            "signature": hex::encode(&sig),
-            "signature_algorithm": "Ed25519",
-        }));
+        host.set_stamp_response(reply);
 
         let executor = CommunerdetteExecutor::new(host, tbid, crypto, clock, None);
         let result = Communerdette::execute_stamp(
@@ -3769,7 +4047,7 @@ mod tests {
             tbid,
             "returned ForetisRecord must carry the target TBID"
         );
-        assert_eq!(*ca.chronon_number(), chronon_number);
+        assert_eq!(*ca.chronon_number(), 1, "a first-event stamp is chronon 1");
         assert!(
             ca.is_authenticated_quickly(),
             "returned ForetisRecord must be authenticated"
@@ -3844,6 +4122,15 @@ mod tests {
         ) -> Result<Vec<ChrononRecord>, TransportError> {
             Err(TransportError::Unsupported("mock".into()))
         }
+        async fn host_execute_latest_calendar_slice(
+            &self,
+            _peer: &PeerAddr,
+            _target_tbid: &str,
+            _count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            Err(TransportError::Unsupported("mock".into()))
+        }
+
         async fn host_execute_channel_bind_challenge(
             &self,
             _: &PeerAddr,
@@ -4148,6 +4435,18 @@ mod tests {
             &self,
             _peer: &PeerAddr,
             _tick_start: u64,
+            _count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            self.calendar_response
+                .lock()
+                .clone()
+                .ok_or_else(|| TransportError::Unsupported("no calendar response set".into()))
+        }
+
+        async fn host_execute_latest_calendar_slice(
+            &self,
+            _peer: &PeerAddr,
+            _target_tbid: &str,
             _count: u64,
         ) -> Result<Vec<ChrononRecord>, TransportError> {
             self.calendar_response
@@ -4734,9 +5033,7 @@ mod tests {
     #[tokio::test]
     async fn stamp_chronon_postcard_serialization_produces_correct_content_hash() {
         use foretias_core::foretias::tick::SerializationAlgorithm;
-        use foretias_core::foretias::types::SignatureAlgorithm;
 
-        let tbid = Tbid::from_raw([0u8; 96]);
         let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
             foretias_core::crypto_server::new_software(
                 foretias_core::crypto_server::ForetiasCurve::Ed25519,
@@ -4749,49 +5046,15 @@ mod tests {
         let serialized = SerializationAlgorithm::Postcard
             .serialize(original_content)
             .unwrap();
-        let chronon_number: u64 = 1;
-
-        let content_hash = crypto.sha256(&serialized).expect("sha256");
-        let foretis_for_signing = ForetisRecord::builder()
-            .chronon_number(chronon_number)
-            .content_hash(FTByteArray::from(content_hash.bytes))
-            .tbid(tbid)
-            .echo("test".to_string())
-            .tbn("test-tb".to_string())
-            .time_being_reference_time("UE+1000000000ns".to_string())
-            .build()
-            .expect("foretis_for_signing");
-        let sig = crypto
-            .sign_with(
-                &foretis_for_signing.sig_input_bytes(),
-                SignatureAlgorithm::Ed25519,
-            )
-            .expect("sign");
-        let pub_key_bytes = match crypto.public_key() {
-            foretias_core::crypto_server::CryptoPublicKey::Ed25519(k) => k.bytes.to_vec(),
-            _ => panic!("expected Ed25519"),
-        };
-        let chronon_record = ChrononRecord::builder()
-            .chronon_number(chronon_number)
-            .public_key(FTByteVector::from(pub_key_bytes))
-            .forward_foretis(FTByteVector::from(vec![2u8; 64]))
-            .backward_foretis(FTByteVector::from(vec![3u8; 64]))
-            .aa_nonce(FTByteArray::from([4u8; 16]))
-            .tbid(tbid)
-            .tb_version(0)
-            .build()
-            .expect("chronon_record");
+        // Real stamp made as a Chronomatter's first event (genesis passes R8 gate).
+        let (tbid, chronon_record, reply) = real_genesis_stamp(&serialized);
 
         let host = Arc::new(ConfigurableMockHost::new(Some(make_record(
             "peer-1",
             "127.0.0.1:4002",
         ))));
         host.set_calendar_response(vec![chronon_record]);
-        host.set_stamp_response(serde_json::json!({
-            "foretis": foretis_for_signing,
-            "signature": hex::encode(&sig),
-            "signature_algorithm": "Ed25519",
-        }));
+        host.set_stamp_response(reply);
 
         let executor = CommunerdetteExecutor::new(host, tbid, crypto.clone(), clock, None);
         let result = Communerdette::execute_stamp(
@@ -4815,9 +5078,7 @@ mod tests {
     #[tokio::test]
     async fn stamp_chronon_bincode_serialization_produces_correct_content_hash() {
         use foretias_core::foretias::tick::SerializationAlgorithm;
-        use foretias_core::foretias::types::SignatureAlgorithm;
 
-        let tbid = Tbid::from_raw([0u8; 96]);
         let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
             foretias_core::crypto_server::new_software(
                 foretias_core::crypto_server::ForetiasCurve::Ed25519,
@@ -4830,49 +5091,15 @@ mod tests {
         let serialized = SerializationAlgorithm::Bincode
             .serialize(original_content)
             .unwrap();
-        let chronon_number: u64 = 1;
-
-        let content_hash = crypto.sha256(&serialized).expect("sha256");
-        let foretis_for_signing = ForetisRecord::builder()
-            .chronon_number(chronon_number)
-            .content_hash(FTByteArray::from(content_hash.bytes))
-            .tbid(tbid)
-            .echo("test".to_string())
-            .tbn("test-tb".to_string())
-            .time_being_reference_time("UE+1000000000ns".to_string())
-            .build()
-            .expect("foretis_for_signing");
-        let sig = crypto
-            .sign_with(
-                &foretis_for_signing.sig_input_bytes(),
-                SignatureAlgorithm::Ed25519,
-            )
-            .expect("sign");
-        let pub_key_bytes = match crypto.public_key() {
-            foretias_core::crypto_server::CryptoPublicKey::Ed25519(k) => k.bytes.to_vec(),
-            _ => panic!("expected Ed25519"),
-        };
-        let chronon_record = ChrononRecord::builder()
-            .chronon_number(chronon_number)
-            .public_key(FTByteVector::from(pub_key_bytes))
-            .forward_foretis(FTByteVector::from(vec![2u8; 64]))
-            .backward_foretis(FTByteVector::from(vec![3u8; 64]))
-            .aa_nonce(FTByteArray::from([4u8; 16]))
-            .tbid(tbid)
-            .tb_version(0)
-            .build()
-            .expect("chronon_record");
+        // Real stamp made as a Chronomatter's first event (genesis passes R8 gate).
+        let (tbid, chronon_record, reply) = real_genesis_stamp(&serialized);
 
         let host = Arc::new(ConfigurableMockHost::new(Some(make_record(
             "peer-1",
             "127.0.0.1:4002",
         ))));
         host.set_calendar_response(vec![chronon_record]);
-        host.set_stamp_response(serde_json::json!({
-            "foretis": foretis_for_signing,
-            "signature": hex::encode(&sig),
-            "signature_algorithm": "Ed25519",
-        }));
+        host.set_stamp_response(reply);
 
         let executor = CommunerdetteExecutor::new(host, tbid, crypto.clone(), clock, None);
         let result = Communerdette::execute_stamp(
@@ -4914,6 +5141,293 @@ mod tests {
         assert_ne!(
             hash_postcard.bytes, hash_bincode.bytes,
             "different serialization algorithms must produce different content hashes"
+        );
+    }
+}
+
+/// D1: `CommunerdetteLine` fetches are anchored — walked from genesis or from
+/// an authenticated checkpoint — so mid-chain records become `CleanAuthenticated`.
+#[cfg(test)]
+mod anchored_fetch_tests {
+    use super::super::chain_anchor::test_chains::{chain, crypto};
+    use super::*;
+
+    /// Serves `chain` with `get_calendar_slice` semantics and logs requests.
+    struct ChainHost {
+        chain: Vec<ChrononRecord>,
+        stamp_reply: Option<serde_json::Value>,
+        anchors: Option<Arc<ChainAnchorCache>>,
+        delay: Option<TokioDuration>,
+        requests: parking_lot::Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl ChainHost {
+        fn new(chain: Vec<ChrononRecord>, anchors: Option<Arc<ChainAnchorCache>>) -> Self {
+            Self {
+                chain,
+                stamp_reply: None,
+                anchors,
+                delay: None,
+                requests: parking_lot::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_requests(&self) -> Vec<(u64, u64)> {
+            std::mem::take(&mut *self.requests.lock())
+        }
+    }
+
+    #[async_trait]
+    impl CommunerdetteHost for ChainHost {
+        async fn host_lookup_tbid(&self, _: &str, _: &str) -> Option<PeerRegistrationRecord> {
+            Some(PeerRegistrationRecord {
+                peer_id: "peer-1".into(),
+                tbid: String::new(),
+                multiaddr: "/ip4/127.0.0.1/tcp/9901".into(),
+                json_rpc: "127.0.0.1:4002".into(),
+                chronon_ns: 1_000_000_000,
+                registered_at_ns: 1,
+                capabilities: vec![],
+                signature: Vec::new(),
+            })
+        }
+        fn host_lookup_tbid_cached(&self, _: &str) -> Option<PeerRegistrationRecord> {
+            None
+        }
+        fn host_namespace(&self) -> String {
+            "test".into()
+        }
+        fn host_swarm_available(&self) -> bool {
+            false
+        }
+        fn host_local_peer_id(&self) -> Option<libp2p::PeerId> {
+            None
+        }
+        async fn host_execute_stamp(
+            &self,
+            _: &PeerAddr,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, TransportError> {
+            self.stamp_reply
+                .clone()
+                .ok_or_else(|| TransportError::Unsupported("no stamp reply".into()))
+        }
+        async fn host_execute_calendar_slice(
+            &self,
+            _: &PeerAddr,
+            tick_start: u64,
+            count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            self.requests.lock().push((tick_start, count));
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(self
+                .chain
+                .iter()
+                .filter(|r| *r.chronon_number() >= tick_start)
+                .take(count as usize)
+                .cloned()
+                .collect())
+        }
+        async fn host_execute_latest_calendar_slice(
+            &self,
+            _: &PeerAddr,
+            _: &str,
+            count: u64,
+        ) -> Result<Vec<ChrononRecord>, TransportError> {
+            let skip = self.chain.len().saturating_sub(count as usize);
+            Ok(self.chain[skip..].to_vec())
+        }
+        async fn host_execute_channel_bind_challenge(
+            &self,
+            _: &PeerAddr,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<serde_json::Value, TransportError> {
+            Err(TransportError::Unsupported("mock".into()))
+        }
+        async fn host_execute_ping(&self, _: &PeerAddr) -> Result<(), TransportError> {
+            Err(TransportError::Unsupported("mock".into()))
+        }
+        fn host_sign_probity_report(
+            &self,
+            _: &crate::probity::ProbityReportRecord,
+        ) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+        fn host_publish_probity_report(&self, _: Vec<u8>) {}
+        fn host_chain_anchors(&self) -> Option<Arc<ChainAnchorCache>> {
+            self.anchors.clone()
+        }
+    }
+
+    fn executor(host: &Arc<ChainHost>, tbid: Tbid) -> CommunerdetteExecutor {
+        CommunerdetteExecutor::new(
+            Arc::clone(host) as Arc<dyn CommunerdetteHost>,
+            tbid,
+            crypto(),
+            Arc::new(SystemClock),
+            None,
+        )
+    }
+
+    const T: TokioDuration = TokioDuration::from_secs(5);
+
+    #[tokio::test]
+    async fn mid_chain_chronon_is_walked_from_genesis_then_from_the_cache() {
+        let records = chain(0).to_vec();
+        let tbid = *records[0].tbid();
+        let host = Arc::new(ChainHost::new(records, Some(Arc::default())));
+        let exec = executor(&host, tbid);
+
+        let at_20 = Communerdette::execute_tick(&exec, 20, T)
+            .await
+            .expect("mid-chain chronon is anchored");
+        assert_eq!(*at_20.chronon_number(), 20);
+        assert_eq!(host.take_requests(), vec![(1, 20)]);
+
+        let at_25 = Communerdette::execute_tick(&exec, 25, T)
+            .await
+            .expect("forward from the cached head");
+        assert_eq!(*at_25.chronon_number(), 25);
+        assert_eq!(host.take_requests(), vec![(21, 5)]);
+    }
+
+    #[tokio::test]
+    async fn without_a_host_cache_every_fetch_walks_from_genesis() {
+        let records = chain(0).to_vec();
+        let tbid = *records[0].tbid();
+        let host = Arc::new(ChainHost::new(records, None));
+        let exec = executor(&host, tbid);
+        for target in [12, 13] {
+            Communerdette::execute_tick(&exec, target, T)
+                .await
+                .expect("anchored");
+            assert_eq!(host.take_requests(), vec![(1, target)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_chain_slice_is_anchored() {
+        let records = chain(0).to_vec();
+        let tbid = *records[0].tbid();
+        let host = Arc::new(ChainHost::new(records, Some(Arc::default())));
+        let slice = Communerdette::execute_calendar_slice(&executor(&host, tbid), 30, 5, T)
+            .await
+            .expect("anchored slice");
+        let numbers: Vec<u64> = slice.iter().map(|r| *r.chronon_number()).collect();
+        assert_eq!(numbers, vec![30, 31, 32, 33, 34]);
+    }
+
+    #[tokio::test]
+    async fn latest_mid_chain_chronon_is_anchored() {
+        let records = chain(1).to_vec();
+        let tbid = *records[0].tbid();
+        let host = Arc::new(ChainHost::new(records, Some(Arc::default())));
+        let latest = Communerdette::execute_latest_chronon(&executor(&host, tbid), T)
+            .await
+            .expect("latest is anchored by walking");
+        assert_eq!(*latest.chronon_number(), 40);
+    }
+
+    #[tokio::test]
+    async fn stamp_at_a_mid_chain_chronon_passes_the_gate() {
+        // A stamp after several ticks is signed by a mid-chain chronon's key.
+        #[derive(Default)]
+        struct Capture(parking_lot::Mutex<Vec<ChrononRecord>>);
+        impl foretias_core::foretias::callbacks::TickObserver for Capture {
+            fn on_tick_advance(
+                &self,
+                _: foretias_core::foretias::types::TickNumber,
+                _: &[u8],
+                record: &ChrononRecord,
+            ) {
+                self.0.lock().push(record.clone());
+            }
+        }
+        let capture = Arc::new(Capture::default());
+        let cm = foretias_core::chronomatter::Chronomatter::new(
+            1_000_000_000,
+            Arc::clone(&capture) as _,
+            crypto(),
+        )
+        .expect("chronomatter");
+        for _ in 0..6 {
+            cm.daemon_tick().expect("tick");
+        }
+        let content = b"mid-chain stamp".to_vec();
+        let stamped = cm.stamp(content.clone(), "e".into()).expect("stamp");
+        let records = capture.0.lock().clone();
+        assert!(*stamped.foretis().chronon_number() > 1);
+        let mut host = ChainHost::new(records, Some(Arc::default()));
+        host.stamp_reply = Some(serde_json::json!({
+            "foretis": stamped.foretis(),
+            "signature": hex::encode(stamped.signature_bytes()),
+            "signature_algorithm": stamped.signature_algorithm(),
+        }));
+        let host = Arc::new(host);
+        let foretis =
+            Communerdette::execute_stamp(&executor(&host, cm.tbid()), content, "e".into(), T)
+                .await
+                .expect("mid-chain stamp authenticates");
+        assert_eq!(
+            *foretis.inner().chronon_number(),
+            *stamped.foretis().chronon_number()
+        );
+    }
+
+    #[tokio::test]
+    async fn whole_walk_is_bounded_by_the_call_timeout() {
+        let records = chain(0).to_vec();
+        let tbid = *records[0].tbid();
+        let mut host = ChainHost::new(records, Some(Arc::default()));
+        host.delay = Some(TokioDuration::from_millis(200));
+        let host = Arc::new(host);
+        let result =
+            Communerdette::execute_tick(&executor(&host, tbid), 20, TokioDuration::from_millis(50))
+                .await;
+        assert!(
+            matches!(
+                result,
+                Err(CommunerdetteError::Transport(TransportError::Timeout))
+            ),
+            "got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn equivocation_surfaces_as_its_own_error() {
+        // The owner reports a "latest" record 40 that differs from the record 40
+        // its chain walk yields.
+        let records = chain(2).to_vec();
+        let tbid = *records[0].tbid();
+        let mut value = serde_json::to_value(&records[39]).expect("json");
+        value["aa_nonce"] = serde_json::to_value(records[2].aa_nonce()).expect("nonce");
+        let forged: ChrononRecord = serde_json::from_value(value).expect("record");
+        let host = Arc::new(ChainHost::new(records, Some(Arc::default())));
+        let cache = host.anchors.clone().expect("cache");
+        let peer = PeerAddr {
+            json_rpc: "127.0.0.1:4002".into(),
+            peer_id: None,
+            last_seen_ns: 0,
+        };
+        let exec = executor(&host, tbid);
+        let result: Result<_, CommunerdetteError> = cache
+            .anchored_latest(&*exec.crypto, tbid, forged, |first, n| {
+                exec.do_calendar_slice(&peer, first, n)
+            })
+            .await
+            .map_err(Into::into);
+        assert!(
+            matches!(
+                result,
+                Err(CommunerdetteError::Equivocation { chronon: 40, .. })
+            ),
+            "got {result:?}"
         );
     }
 }

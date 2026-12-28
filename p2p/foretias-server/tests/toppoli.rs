@@ -407,6 +407,50 @@ impl ToppliLivenessTest {
     }
 }
 
+/// Static attestation target list for Toppoli: lets each Calendar attest the
+/// other in-process peers without depending on DHT discovery.
+struct ToppoliStaticTargets(Vec<foretias_core::foretias::types::Tbid>);
+
+impl foretias_server::calendar::AttestationTargets for ToppoliStaticTargets {
+    fn attestation_candidates(&self) -> Vec<foretias_core::foretias::types::Tbid> {
+        self.0.clone()
+    }
+}
+
+/// Fixture for priority-3 mutual-attestation scheduling (Local Swarm R4).
+///
+/// All peers run with Communerd (full mesh). Each Calendar's attestation
+/// scheduler is pointed at every other peer's TBID.
+pub struct ToppoliAttestationTest {
+    pub harness: ToppliHarness,
+}
+
+impl ToppoliAttestationTest {
+    pub async fn setup(peers: usize, every_n_chronons: u64) -> Self {
+        let cfg = ToppliPeerConfig {
+            with_communerd: true,
+            ..Default::default()
+        };
+        let mut harness = ToppliHarness::with_peers(peers, cfg);
+        harness.topology_full_mesh();
+        harness.start_all().await;
+        let tbids: Vec<_> = harness.running_peers().map(|p| p.server.tbid()).collect();
+        for peer in harness.running_peers() {
+            let own = peer.server.tbid();
+            let others = tbids.iter().copied().filter(|t| *t != own).collect();
+            peer.server.calendar().enable_mutual_attestation(
+                every_n_chronons,
+                Arc::new(ToppoliStaticTargets(others)),
+            );
+        }
+        Self { harness }
+    }
+
+    pub async fn teardown(mut self) {
+        self.harness.stop_all(50).await;
+    }
+}
+
 /// Fixture for Gossip and Node Failure (GNF) tests.
 ///
 /// Starts with a ring topology so tests can explore partial connectivity
@@ -1111,8 +1155,14 @@ async fn toppoli_l2_verified() {
 ///
 /// Peer 0 stamps content via peer 1's server, verifies the ForetisRecord response
 /// is valid and contains the correct content hash.
+///
+/// Fails today (it used to pass by only logging the failure). Observed:
+/// Toppoli peers never DHT-register, so `line.stamp` cannot resolve peer 1's
+/// TBID ("TBID ... not found in DHT"). The stamp's mid-chain producing record
+/// is no longer a blocker: D1 anchoring (Stream G) walks the chain from genesis
+/// (re-observed 2026-12-24: only the routing failure remains).
 #[tokio::test]
-#[ignore = "toppoli: L3 integration; run with --include-ignored"]
+#[ignore = "blocked: Toppoli peers have no TBID routing (no DHT registration, observed); D1 anchoring resolved"]
 async fn toppoli_l3_stamp() {
     let f = ToppliLivenessTest::setup(2).await;
 
@@ -1138,27 +1188,29 @@ async fn toppoli_l3_stamp() {
     )
     .await;
 
-    match result {
-        Ok(Ok(foretis)) => {
-            let inner = foretis.inner();
-            assert_eq!(
-                inner.tbid().to_hex(),
-                peer1_tbid.to_hex(),
-                "ForetisRecord TBID must match peer 1"
-            );
-            assert!(*inner.chronon_number() > 0, "chronon_number must be > 0");
-            tracing::info!(
-                chronon = inner.chronon_number(),
-                "toppoli_l3_stamp: stamp succeeded"
-            );
-        }
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "toppoli_l3_stamp: stamp failed — DHT or transport may not be ready");
-        }
-        Err(_) => {
-            tracing::warn!("toppoli_l3_stamp: stamp timed out");
-        }
-    }
+    let foretis = match result {
+        Ok(Ok(foretis)) => foretis,
+        Ok(Err(e)) => panic!("toppoli_l3_stamp: stamp via CommunerdetteLine failed: {e}"),
+        Err(_) => panic!("toppoli_l3_stamp: stamp timed out after 10 s"),
+    };
+    let inner = foretis.inner();
+    assert_eq!(
+        inner.tbid().to_hex(),
+        peer1_tbid.to_hex(),
+        "ForetisRecord TBID must match peer 1"
+    );
+    assert!(*inner.chronon_number() > 0, "chronon_number must be > 0");
+    let expected_hash = foretias_core::crypto_server::new_software(
+        foretias_core::crypto_server::ForetiasCurve::Ed25519,
+    )
+    .expect("crypto")
+    .sha256(&content)
+    .expect("sha256");
+    assert_eq!(
+        inner.content_hash().as_ref(),
+        expected_hash.bytes.as_slice(),
+        "ForetisRecord must carry the stamped content's hash"
+    );
 
     f.teardown().await;
 }
@@ -1214,6 +1266,76 @@ async fn toppoli_fb_gossip_integration() {
              channel bind or FB emission may not be wired yet"
         );
     }
+
+    f.teardown().await;
+}
+
+/// R4 + priority invariant: with attestation due every chronon, every
+/// peer's Calendar schedules and runs `DoChrononAttestation` on its own
+/// (initiation is local), never exceeds the in-flight cap, and keeps
+/// recording ticks at the chronon rate.
+///
+/// Recording of remote evidence is NOT asserted here: it is blocked by the
+/// Take 3 gate (see `mutual_attestation_integration.rs`
+/// `scheduled_attestation_records_external_attestation`).
+#[tokio::test]
+#[ignore = "toppoli: mutual attestation scheduling; run with --include-ignored"]
+async fn toppoli_attestation_scheduled_without_starving_ticks() {
+    use foretias_core::foretias::tick::CalendarLookup;
+    use foretias_server::calendar::DEFAULT_MAX_IN_FLIGHT_ATTESTATIONS;
+
+    const PEERS: usize = 3;
+    const WINDOW_MS: u64 = 3_000;
+    let f = ToppoliAttestationTest::setup(PEERS, 1).await;
+    let start_ticks: Vec<u64> = f
+        .harness
+        .running_peers()
+        .map(|p| p.server.calendar().latest().unwrap_or(0))
+        .collect();
+    for p in f.harness.running_peers() {
+        assert!(
+            p.server.calendar().attestation_wired(),
+            "peer {} pool must hold Communerd + Chronomatter",
+            p.idx
+        );
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(WINDOW_MS);
+    let mut max_in_flight = 0;
+    while tokio::time::Instant::now() < deadline {
+        for p in f.harness.running_peers() {
+            max_in_flight = max_in_flight.max(p.server.calendar().attestation_in_flight());
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // 100 ms chronons over a 3 s window: ~30 ticks; require 70%.
+    let min_ticks = WINDOW_MS / 100 * 7 / 10;
+    for (p, start) in f.harness.running_peers().zip(start_ticks) {
+        let cal = p.server.calendar();
+        let stats = cal.attestation_stats();
+        let ticks = cal.latest().unwrap_or(0) - start;
+        tracing::info!(peer = p.idx, ?stats, ticks, "toppoli attestation stats");
+        assert!(
+            stats.scheduled >= 1,
+            "peer {} scheduled no attestation: {stats:?}",
+            p.idx
+        );
+        assert!(
+            stats.attempted >= 1,
+            "peer {} ran no attestation: {stats:?}",
+            p.idx
+        );
+        assert!(
+            ticks >= min_ticks,
+            "peer {} recorded {ticks} ticks in {WINDOW_MS} ms (< {min_ticks}): priority 1 starved",
+            p.idx
+        );
+    }
+    assert!(
+        max_in_flight <= DEFAULT_MAX_IN_FLIGHT_ATTESTATIONS,
+        "in-flight attestations exceeded the cap: {max_in_flight}"
+    );
 
     f.teardown().await;
 }

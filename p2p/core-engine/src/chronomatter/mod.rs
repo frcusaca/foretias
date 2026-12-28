@@ -16,6 +16,7 @@ use crate::core::identity::PrivKeyHandle;
 use crate::crypto_server::CryptoServer;
 use crate::error::NodeError;
 use crate::foretias::callbacks::{MutualAttestObserver, TickObserver};
+use crate::foretias::tick::genesis_tbid_blob;
 use crate::foretias::tick::CalendarLookup;
 use crate::foretias::tick::StampedForetis;
 use crate::foretias::types::{Tbid, TbidSecret, TickNumber};
@@ -46,6 +47,13 @@ pub struct Chronomatter {
     /// Per-tick stamp counter — counts user-initiated stamps since last tick advance.
     /// Does not include auto-attestation itself, but may include mutual attestations.
     chronon_stamp_count: AtomicU64,
+    /// Serializes chronon production (stamp and daemon tick). Each produced
+    /// chronon takes the next number, generates its key, signs with the
+    /// current/previous keys by relative index and emits its record; without
+    /// this, a racing stamp and tick interleave those steps, so records reach
+    /// the observer out of order (and are dropped by the Calendar) or are signed
+    /// with another chronon's key.
+    production: Mutex<()>,
 }
 
 /// Result of building an auto-attestation: (signature, slow_signature, nonce, stamp_count).
@@ -77,6 +85,7 @@ impl Chronomatter {
             daemon_handle: Mutex::new(None),
             is_dormant: AtomicBool::new(false),
             chronon_stamp_count: AtomicU64::new(0),
+            production: Mutex::new(()),
         })
     }
 
@@ -94,8 +103,10 @@ impl Chronomatter {
         let calendar_data = Calendar::load(path)?;
         let latest_tick = CalendarLookup::latest(&calendar_data).unwrap_or(0);
 
-        let (tbid, _tbid_secret) = TbidSecret::generate().map_err(NodeError::Crypto)?;
-        let tbn = format!("tf-{}", &tbid.to_hex()[..16]);
+        // Dormant (verify-only) mode serves the loaded calendar, so it speaks
+        // for that calendar's TBID/TBN; it holds no TBID signing key.
+        let tbid = *calendar_data.tbid();
+        let tbn = calendar_data.tbn().to_string();
 
         Ok(Self {
             tbid,
@@ -111,11 +122,20 @@ impl Chronomatter {
             daemon_handle: Mutex::new(None),
             is_dormant: AtomicBool::new(true),
             chronon_stamp_count: AtomicU64::new(0),
+            production: Mutex::new(()),
         })
     }
 
     pub fn is_dormant(&self) -> bool {
         self.is_dormant.load(SeqCst)
+    }
+
+    /// Whether this Chronomatter holds its TBID signing key.
+    ///
+    /// False for a Chronomatter loaded from a persisted calendar (dormant,
+    /// verify-only): it can verify but never sign as its TBID.
+    pub fn has_tbid_signing_key(&self) -> bool {
+        self.tbid_secret.is_some()
     }
 
     pub fn set_dormant(&self, dormant: bool) {
@@ -295,10 +315,7 @@ impl Chronomatter {
         new_pub: [u8; 32],
         secret: &TbidSecret,
     ) -> Result<GenesisAttestationParts, NodeError> {
-        let mut genesis_blob = Vec::with_capacity(96 + 8 + new_pub.len());
-        genesis_blob.extend_from_slice(&self.tbid.raw_bytes());
-        genesis_blob.extend_from_slice(&tick.to_be_bytes());
-        genesis_blob.extend_from_slice(&new_pub);
+        let genesis_blob = genesis_tbid_blob(&self.tbid, tick, &new_pub);
         let genesis_sig = secret.sign(&genesis_blob).map_err(NodeError::Crypto)?;
         info!(
             genesis_blob_len = genesis_blob.len(),
@@ -394,6 +411,7 @@ impl Chronomatter {
             ));
         }
 
+        let _producing = self.production.lock();
         let tick = self.current_tick.fetch_add(1, SeqCst) + 1;
 
         // Increment stamp counter — this count is included in the auto-attestation blob
@@ -560,6 +578,7 @@ impl Chronomatter {
             return Ok(());
         }
 
+        let _producing = self.production.lock();
         let tick = self.current_tick.fetch_add(1, SeqCst) + 1;
 
         self.generate_and_store_keypair()?;
@@ -569,6 +588,8 @@ impl Chronomatter {
 
         let record = self.build_tick_record(tick, new_pub)?;
         self.notify_observer(tick, &new_pub, &record);
+        // Only the clock produces clock chronons; `stamp` never reaches here.
+        self.tick_observer.on_clock_chronon(TickNumber(tick));
         info!(tick = tick, "Tick #{}", tick);
 
         Ok(())
@@ -774,10 +795,75 @@ mod tests {
     }
 
     #[test]
+    fn from_calendar_adopts_loaded_identity_without_signing_key() {
+        let (cm_init, _, cal_init) = make_chronomatter();
+        cm_init.stamp(b"init".to_vec(), "init".to_string()).unwrap();
+        assert!(cm_init.has_tbid_signing_key());
+        let tmp = std::env::temp_dir().join(format!(
+            "chronomatter_identity_test_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, serde_json::to_string(&*cal_init.read()).unwrap()).unwrap();
+        let crypto =
+            Arc::from(crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519).unwrap());
+        let observer = Arc::new(DummyObserver {
+            last_tick: Arc::new(AtomicU64Std::new(0)),
+            calendar: Arc::new(RwLock::new(Calendar::new(cm_init.tbid(), cm_init.tbn()))),
+        });
+        let cm = Chronomatter::from_calendar(tmp.to_str().unwrap(), crypto, observer).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(cm.tbid(), *cal_init.read().tbid());
+        assert_eq!(cm.tbn(), cal_init.read().tbn());
+        assert!(!cm.has_tbid_signing_key());
+    }
+
+    #[test]
     fn integrity_check_empty_calendar() {
         let (cm, _last, calendar) = make_chronomatter();
         let results = cm.integrity_check(&*calendar.read(), None, None).unwrap();
         assert!(results.is_empty());
+    }
+
+    /// R9 probe: stamps racing daemon ticks must still give every chronon a
+    /// record, each stamp must verify under its own chronon's key, and the
+    /// chain must stay intact.
+    #[test]
+    fn concurrent_stamps_and_ticks_keep_chronon_records_consistent() {
+        const ROUNDS: usize = 300;
+        let (cm, _last, calendar) = make_chronomatter();
+        let stamps = std::thread::scope(|s| {
+            let ticker = s.spawn(|| {
+                for _ in 0..ROUNDS {
+                    cm.daemon_tick().unwrap();
+                }
+            });
+            let stamps: Vec<StampedForetis> = (0..ROUNDS)
+                .map(|i| cm.stamp(format!("c{i}").into_bytes(), "e".into()).unwrap())
+                .collect();
+            ticker.join().expect("ticker thread");
+            stamps
+        });
+        let cal = calendar.read();
+        let numbers: Vec<u64> = cal.ticks.iter().map(|t| t.chronon_number).collect();
+        let expected: Vec<u64> = (1..=(2 * ROUNDS) as u64).collect();
+        assert_eq!(
+            numbers, expected,
+            "every chronon (stamp or tick) has a record"
+        );
+        for (i, stamped) in stamps.iter().enumerate() {
+            let valid = cm
+                .verify(
+                    &stamped.foretis,
+                    &stamped.signature_bytes,
+                    &stamped.signature_algorithm,
+                    format!("c{i}").as_bytes(),
+                    &*cal,
+                )
+                .unwrap();
+            assert!(valid, "stamp {i} verifies under its own chronon record");
+        }
+        let pairs = cm.integrity_check(&*cal, None, None).unwrap();
+        assert!(pairs.iter().all(|&v| v), "auto-attestation chain intact");
     }
 
     #[test]
@@ -790,5 +876,43 @@ mod tests {
         // 2 pair checks (1→2, 2→3) = 2
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|&v| v));
+    }
+
+    /// Records which chronons reach each observer hook.
+    #[derive(Default)]
+    struct HookLog {
+        advanced: parking_lot::Mutex<Vec<u64>>,
+        clock: parking_lot::Mutex<Vec<u64>>,
+    }
+    impl TickObserver for HookLog {
+        fn on_tick_advance(&self, chronon_number: TickNumber, _: &[u8], _: &ChrononRecord) {
+            self.advanced.lock().push(chronon_number.0);
+        }
+        fn on_clock_chronon(&self, chronon_number: TickNumber) {
+            self.clock.lock().push(chronon_number.0);
+        }
+    }
+
+    /// Stream I: the clock hook fires for daemon ticks only, after the record;
+    /// stamp-minted chronons are recorded but never reported as clock chronons.
+    #[test]
+    fn clock_hook_fires_only_for_daemon_ticks() {
+        let log = Arc::new(HookLog::default());
+        let crypto: Arc<dyn crate::crypto_server::CryptoServer> =
+            Arc::from(crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519).unwrap());
+        let cm = Chronomatter::new(
+            1_000_000_000,
+            Arc::clone(&log) as Arc<dyn TickObserver>,
+            crypto,
+        )
+        .unwrap();
+        cm.daemon_tick().unwrap(); // 1 clock
+        let _ = cm.stamp(b"a".to_vec(), "e".into()).unwrap(); // 2 stamp
+        let _ = cm.stamp(b"b".to_vec(), "e".into()).unwrap(); // 3 stamp
+        cm.daemon_tick().unwrap(); // 4 clock
+        let _ = cm.stamp(b"c".to_vec(), "e".into()).unwrap(); // 5 stamp
+        cm.daemon_tick().unwrap(); // 6 clock
+        assert_eq!(*log.advanced.lock(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(*log.clock.lock(), vec![1, 4, 6]);
     }
 }

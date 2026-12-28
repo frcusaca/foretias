@@ -30,17 +30,10 @@ fn find_available_port() -> u16 {
 /// End-to-end source → mirror dump.
 ///
 /// This test exercises the full pipeline from FindNewMirror → mirror_announce
-/// → InitiateDump → history_dump_chunk → history_dump_complete. The wire
-/// path works (verified by structural sub-tests below); the gate that
-/// currently prevents an assertion on `mirror.tick_count >= TICKS` is the
-/// Take 3 inbound gate's genesis verifier: `UnverifiedSignatureEnvelope<ChrononRecord>::verify`
-/// returns `CleanAuthError::NotYetImplemented` for `tb_version >= 1`
-/// (PQC genesis verification is deferred until `tbid_verify` is wired —
-/// see `core-engine/src/foretias/clean_auth.rs:267-269`).
-///
-/// Re-enable once PQC genesis verification ships.
+/// → InitiateDump → history_dump_chunk → history_dump_complete, including the
+/// receiver-side Take 3 chain gate, which authenticates the dual-key-signed
+/// genesis (R8, LOCAL_SWARM_ENABLEMENT_SPEC) and then every chain link.
 #[tokio::test]
-#[ignore = "blocked on PQC genesis verification (clean_auth.rs:269 — tb_version >= 1 returns NotYetImplemented). The full mirror_announce → history_dump_chunk wire path works; only the receiver-side chain verify gate stubs out."]
 async fn source_dumps_history_to_mirror() {
     // ── Spin up Mirror (B) ──────────────────────────────────────────────
     let port_b = find_available_port();

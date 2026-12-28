@@ -7,7 +7,7 @@ use foretias_core::noise;
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
-use super::transport::{PeerAddr, PeerTransport, TransportError};
+use super::transport::{latest_slice_params, PeerAddr, PeerTransport, TransportError};
 
 /// JSON-RPC transport over TCP.
 pub struct JsonRpcTransport {
@@ -49,6 +49,21 @@ impl PeerTransport for JsonRpcTransport {
             "cal_chronon_start": tick_start,
             "count": count,
         });
+        let result = self
+            .json_rpc_call(peer, "get_calendar_slice", params)
+            .await?;
+        let records: Vec<ChrononRecord> =
+            serde_json::from_value(result).map_err(|e| TransportError::Decode(e.to_string()))?;
+        Ok(records)
+    }
+
+    async fn get_latest_calendar_slice(
+        &self,
+        peer: &PeerAddr,
+        target_tbid: &str,
+        count: u64,
+    ) -> Result<Vec<ChrononRecord>, TransportError> {
+        let params = latest_slice_params(target_tbid, count);
         let result = self
             .json_rpc_call(peer, "get_calendar_slice", params)
             .await?;

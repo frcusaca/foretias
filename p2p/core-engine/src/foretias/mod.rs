@@ -2,6 +2,7 @@
 
 pub mod calendar;
 pub mod callbacks;
+pub mod chain_walk;
 pub mod clean_auth;
 pub mod encoding;
 pub mod external_attestation;

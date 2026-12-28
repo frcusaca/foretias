@@ -16,11 +16,19 @@
 //!
 //! Priorities 4–5 are driven by the task queue (see `calendar::task_queue`) and
 //! receive peer-pool change notifications via [`PeerChangeCallback`] from
-//! Communerd. Priorities 1–3 are synchronous (Chronomatter ticks the calendar
-//! directly) and cannot be starved by mirror/replication work.
+//! Communerd. Priorities 1–2 are synchronous (Chronomatter ticks the calendar
+//! directly) and cannot be starved by mirror/replication work. Priority 3
+//! (mutual attestation) is *decided* synchronously on the clock-chronon path —
+//! every `every_n_chronons` clock chronons, see `calendar::attestation` — but
+//! *executed* on the task queue, bounded by an in-flight cap that skips rather
+//! than queues, so it can never delay priorities 1–2. Only clock chronons
+//! (`TickObserver::on_clock_chronon`) count: a stamp mints a chronon too (R9),
+//! and counting those would let attestation stamps schedule more attestations.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+pub mod attestation;
 pub mod task_queue;
 
 use foretias_core::core::identity::PrivKeyHandle;
@@ -35,11 +43,14 @@ use parking_lot::RwLock;
 use rand::Rng;
 use tracing::{debug, info, warn};
 
+pub use attestation::{
+    AttestationScheduler, AttestationStats, AttestationTargets, DEFAULT_MAX_IN_FLIGHT_ATTESTATIONS,
+};
 pub use foretias_client::calendar::mirror::{compute_hash_sanity, MirrorStore};
 pub use foretias_core::foretias::callbacks::PeerChangeCallback;
 pub use task_queue::{
-    start_pool, CalendarTask, CalendarTaskSender, MirrorDispatcher, MirrorState, WorkerPool,
-    DEFAULT_WORKER_COUNT,
+    start_pool, AttestationHandles, CalendarTask, CalendarTaskSender, MirrorDispatcher,
+    MirrorState, WorkerPool, DEFAULT_WORKER_COUNT,
 };
 
 /// Approximate 1-in-N chance of enqueuing a `VerifyFbRecorded` task on
@@ -62,10 +73,16 @@ pub struct Calendar {
     /// Owned worker pool handles, kept here so Calendar drives the pool's
     /// lifetime. Phase 4b.6 will wire graceful shutdown through this field.
     worker_pool: std::sync::Mutex<Option<WorkerPool>>,
-    /// Mirror-state handle returned by `start_default_pool_with_dispatcher`.
+    /// Mirror-state handle returned by `task_queue::start_pool`.
     /// Callers can set the local TBID hex, target/min mirror counts, and
     /// inspect the active mirror set. `None` until the queue is started.
     mirror_state: std::sync::Mutex<Option<Arc<MirrorState>>>,
+    /// Priority-3 scheduler: decides on the tick path, shared with the pool.
+    attestation: Arc<AttestationScheduler>,
+    /// Remote TBIDs eligible for attestation (Communerd in production).
+    attestation_targets: RwLock<Option<Arc<dyn AttestationTargets>>>,
+    /// True once the pool was started with Communerd + Chronomatter handles.
+    attestation_wired: AtomicBool,
 }
 
 impl Calendar {
@@ -79,6 +96,9 @@ impl Calendar {
             task_tx: std::sync::Mutex::new(None),
             worker_pool: std::sync::Mutex::new(None),
             mirror_state: std::sync::Mutex::new(None),
+            attestation: Arc::new(AttestationScheduler::default()),
+            attestation_targets: RwLock::new(None),
+            attestation_wired: AtomicBool::new(false),
         }
     }
 
@@ -96,6 +116,9 @@ impl Calendar {
             task_tx: std::sync::Mutex::new(None),
             worker_pool: std::sync::Mutex::new(None),
             mirror_state: std::sync::Mutex::new(None),
+            attestation: Arc::new(AttestationScheduler::default()),
+            attestation_targets: RwLock::new(None),
+            attestation_wired: AtomicBool::new(false),
         })
     }
 
@@ -103,8 +126,13 @@ impl Calendar {
     /// Useful for tests of the queue plumbing that don't exercise network
     /// behavior. Production callers should use `start_task_queue_with_dispatcher`.
     pub fn start_task_queue(&self) {
-        let (tx, pool, state) =
-            task_queue::start_default_pool(self.inner(), Some(self.signing_key_handle()));
+        let (tx, pool, state) = task_queue::start_pool(
+            self.inner(),
+            None,
+            None,
+            Arc::clone(&self.attestation),
+            Some(self.signing_key_handle()),
+        );
         // The mirror state carries the local TBID — populate it from the
         // calendar's current TBID so worker handlers can address themselves.
         let local_tbid = self.tbid().to_hex();
@@ -128,11 +156,26 @@ impl Calendar {
         &self,
         dispatcher: Arc<dyn MirrorDispatcher>,
     ) -> Arc<MirrorState> {
-        let (tx, pool, state) = task_queue::start_default_pool_with_dispatcher(
+        self.start_task_queue_with_handles(dispatcher, None)
+    }
+
+    /// Start the task queue with a `MirrorDispatcher` and the Communerd +
+    /// Chronomatter handles the mutual-attestation handlers require. This is
+    /// the full production wiring used by `TimeFamilyServer`.
+    pub fn start_task_queue_with_handles(
+        &self,
+        dispatcher: Arc<dyn MirrorDispatcher>,
+        handles: Option<AttestationHandles>,
+    ) -> Arc<MirrorState> {
+        let wired = handles.is_some();
+        let (tx, pool, state) = task_queue::start_pool(
             self.inner(),
             Some(dispatcher),
+            handles,
+            Arc::clone(&self.attestation),
             Some(self.signing_key_handle()),
         );
+        self.attestation_wired.store(wired, Ordering::Release);
         let local_tbid = self.tbid().to_hex();
         *state.local_tbid_hex.write() = local_tbid;
         *self.task_tx.lock().unwrap() = Some(tx);
@@ -142,9 +185,82 @@ impl Calendar {
         info!(
             component = "calendar",
             worker_count = task_queue::DEFAULT_WORKER_COUNT,
+            attestation_wired = wired,
             "calendar task queue started with mirror dispatcher"
         );
         returned
+    }
+
+    /// True when the worker pool can run mutual attestation (it was started
+    /// with Communerd + Chronomatter handles).
+    pub fn attestation_wired(&self) -> bool {
+        self.attestation_wired.load(Ordering::Acquire)
+    }
+
+    /// Enable clock-driven mutual attestation (COMBINED_GROUP4_SPEC §5.3):
+    /// every `every_n_chronons` clock chronons, one target from `targets` is
+    /// attested. Stamp-minted chronons never count. `every_n_chronons == 0`
+    /// disables scheduling.
+    pub fn enable_mutual_attestation(
+        &self,
+        every_n_chronons: u64,
+        targets: Arc<dyn AttestationTargets>,
+    ) {
+        *self.attestation_targets.write() = Some(targets);
+        self.attestation.set_every_n_chronons(every_n_chronons);
+        info!(
+            component = "calendar",
+            every_n_chronons, "calendar mutual attestation scheduling enabled"
+        );
+    }
+
+    /// Configured attestation period in chronons (0 = disabled).
+    pub fn attestation_every_n_chronons(&self) -> u64 {
+        self.attestation.every_n_chronons()
+    }
+
+    /// Snapshot of mutual-attestation activity counters.
+    pub fn attestation_stats(&self) -> AttestationStats {
+        self.attestation.stats()
+    }
+
+    /// Number of attestations currently in flight.
+    pub fn attestation_in_flight(&self) -> usize {
+        self.attestation.in_flight_count()
+    }
+
+    /// Priority-3 scheduling point, called once per clock chronon after its
+    /// record is appended. Cheap when not due; never blocks on I/O.
+    fn schedule_attestation(&self, chronon_number: u64, own_tbid: &Tbid) {
+        if !self.attestation.record_clock_chronon() {
+            return;
+        }
+        let Some(targets) = self.attestation_targets.read().clone() else {
+            return;
+        };
+        let candidates = targets.attestation_candidates();
+        let Some(target) = self.attestation.select_target(own_tbid, &candidates) else {
+            debug!(
+                component = "calendar",
+                tick = chronon_number,
+                candidates = candidates.len(),
+                "calendar: attestation due but no eligible target"
+            );
+            return;
+        };
+        let task = CalendarTask::DoChrononAttestation {
+            target_tbid: target.to_hex(),
+        };
+        if self.enqueue_task(task).is_err() {
+            self.attestation.release(&target);
+            return;
+        }
+        debug!(
+            component = "calendar",
+            tick = chronon_number,
+            target_tbid = %target.to_hex(),
+            "calendar: enqueued DoChrononAttestation"
+        );
     }
 
     /// Read-only access to the MirrorState (if the queue has been started).
@@ -266,30 +382,42 @@ impl TickObserver for Calendar {
         _public_key: &[u8],
         tick_record: &ChrononRecord,
     ) {
-        let mut cal = self.inner.write();
-        if let Err(e) = cal.append(tick_record.clone()) {
-            tracing::error!(component = "calendar", tbid = %cal.tbid().to_hex(), tick = chronon_number.0, "calendar: on_tick_advance failed: {}", e);
-        } else {
+        // Priority 1: record the tick. The write lock is released before
+        // any lower-priority scheduling work below.
+        let own_tbid = {
+            let mut cal = self.inner.write();
+            if let Err(e) = cal.append(tick_record.clone()) {
+                tracing::error!(component = "calendar", tbid = %cal.tbid().to_hex(), tick = chronon_number.0, "calendar: on_tick_advance failed: {}", e);
+                return;
+            }
             debug!(component = "calendar", tbid = %cal.tbid().to_hex(), tick = chronon_number.0, tick_count = cal.tick_count(), "calendar: heartbeat");
+            *cal.tbid()
+        };
 
-            // Randomized FB verification: on each successful tick advance,
-            // enqueue a VerifyFbRecorded task with ~1/FB_VERIFY_INTERVAL
-            // probability.
-            if rand::thread_rng().gen_ratio(1, FB_VERIFY_INTERVAL) {
-                let target_tbid = cal.tbid().to_hex();
-                drop(cal);
-                let task = CalendarTask::VerifyFbRecorded { target_tbid };
-                let guard = self.task_tx.lock().unwrap();
-                if let Some(tx) = guard.as_ref() {
-                    let _ = task_queue::enqueue(tx, task);
-                    debug!(
-                        component = "calendar",
-                        tick = chronon_number.0,
-                        "calendar: enqueued VerifyFbRecorded"
-                    );
-                }
+        // Randomized FB verification: on each successful tick advance,
+        // enqueue a VerifyFbRecorded task with ~1/FB_VERIFY_INTERVAL
+        // probability.
+        if rand::thread_rng().gen_ratio(1, FB_VERIFY_INTERVAL) {
+            let task = CalendarTask::VerifyFbRecorded {
+                target_tbid: own_tbid.to_hex(),
+            };
+            let guard = self.task_tx.lock().unwrap();
+            if let Some(tx) = guard.as_ref() {
+                let _ = task_queue::enqueue(tx, task);
+                debug!(
+                    component = "calendar",
+                    tick = chronon_number.0,
+                    "calendar: enqueued VerifyFbRecorded"
+                );
             }
         }
+    }
+
+    fn on_clock_chronon(&self, chronon_number: TickNumber) {
+        // Priority 3: mutual attestation scheduling (bounded, skip-if-busy),
+        // counted in clock chronons only.
+        let own_tbid = *self.inner.read().tbid();
+        self.schedule_attestation(chronon_number.0, &own_tbid);
     }
 }
 
@@ -476,5 +604,111 @@ mod tests {
         }
         // Give the worker pool a tick to drain placeholder dispatches.
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // ── Local Swarm Enablement R4 / Stream I: clock-driven attestation scheduling ──
+
+    struct StaticTargets(Vec<Tbid>);
+    impl AttestationTargets for StaticTargets {
+        fn attestation_candidates(&self) -> Vec<Tbid> {
+            self.0.clone()
+        }
+    }
+
+    /// Record chronon `n` as a clock (daemon) chronon, as Chronomatter does.
+    fn clock_chronon(cal: &Calendar, n: u64) {
+        cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+        cal.on_clock_chronon(TickNumber(n));
+    }
+
+    async fn wait_for(predicate: impl Fn() -> bool) -> bool {
+        for _ in 0..100 {
+            if predicate() {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        predicate()
+    }
+
+    #[tokio::test]
+    async fn calendar_schedules_attestation_every_n_chronons() {
+        let own = Tbid::from_raw([0x0C; 96]);
+        let cal = Calendar::new(own, "attest-sched");
+        cal.start_task_queue();
+        let peers = vec![own, Tbid::from_raw([0x0D; 96]), Tbid::from_raw([0x0E; 96])];
+        cal.enable_mutual_attestation(2, Arc::new(StaticTargets(peers)));
+
+        for n in 1..=6 {
+            clock_chronon(&cal, n);
+            // Let the placeholder worker finish so the in-flight slot frees.
+            assert!(wait_for(|| cal.attestation_in_flight() == 0).await);
+        }
+
+        let stats = cal.attestation_stats();
+        assert_eq!(stats.scheduled, 3, "ticks 2, 4, 6 are scheduling points");
+        assert_eq!(stats.attempted, 3);
+        // Placeholder pool has no Communerd/Chronomatter: every run fails.
+        assert_eq!(stats.failed, 3);
+        assert!(!cal.attestation_wired());
+        assert_eq!(cal.latest(), Some(6), "tick recording is unaffected");
+    }
+
+    #[tokio::test]
+    async fn attestation_counts_clock_chronons_despite_stamp_minted_gaps() {
+        // Stamps mint chronons (R9): here the clock produced the odd chronons
+        // and stamps the even ones. Only the four clock chronons count.
+        let own = Tbid::from_raw([0x12; 96]);
+        let cal = Calendar::new(own, "attest-gaps");
+        cal.start_task_queue();
+        cal.enable_mutual_attestation(2, Arc::new(StaticTargets(vec![Tbid::from_raw([0x13; 96])])));
+        for n in 1u64..=7 {
+            if n % 2 == 1 {
+                clock_chronon(&cal, n);
+            } else {
+                cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+            }
+            assert!(wait_for(|| cal.attestation_in_flight() == 0).await);
+        }
+        assert_eq!(cal.attestation_stats().scheduled, 2);
+        assert_eq!(cal.latest(), Some(7), "every chronon is still recorded");
+    }
+
+    /// Stream I: recording a chronon without the clock hook (a stamp-minted
+    /// chronon) never reaches a scheduling point.
+    #[test]
+    fn recorded_chronons_without_clock_hook_never_schedule() {
+        let cal = Calendar::new(Tbid::from_raw([0x14; 96]), "attest-stamps");
+        cal.enable_mutual_attestation(1, Arc::new(StaticTargets(vec![Tbid::from_raw([0x15; 96])])));
+        for n in 1..=5 {
+            cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+        }
+        let stats = cal.attestation_stats();
+        assert_eq!(
+            stats.scheduled + stats.skipped_busy + stats.no_candidates,
+            0
+        );
+        assert_eq!(cal.latest(), Some(5));
+    }
+
+    #[test]
+    fn attestation_disabled_by_default() {
+        let cal = Calendar::new(Tbid::from_raw([0x0F; 96]), "attest-off");
+        for n in 1..=4 {
+            clock_chronon(&cal, n);
+        }
+        assert_eq!(cal.attestation_stats().scheduled, 0);
+    }
+
+    #[test]
+    fn failed_enqueue_releases_reserved_target() {
+        // Queue never started: enqueue fails, the slot must not leak.
+        let cal = Calendar::new(Tbid::from_raw([0x10; 96]), "attest-noqueue");
+        cal.enable_mutual_attestation(1, Arc::new(StaticTargets(vec![Tbid::from_raw([0x11; 96])])));
+        for n in 1..=3 {
+            clock_chronon(&cal, n);
+        }
+        assert_eq!(cal.attestation_in_flight(), 0);
+        assert_eq!(cal.latest(), Some(3));
     }
 }

@@ -104,6 +104,12 @@ pub fn tbid_sign(secret_key: &SignatureBytes, msg: &[u8]) -> Result<SignatureByt
 ///
 /// Returns Ok(true) if both Ed25519 and SLH-DSA signatures validate.
 /// Returns Ok(false) if either signature is invalid.
+///
+/// # Errors
+///
+/// `CryptoError::BadInput` if `public_key` is not 96 bytes or `sig` is not
+/// exactly 49,920 bytes. `sig` is peer-supplied on several inbound paths, so the
+/// length is checked before it is copied into the fixed C buffer (and again in C).
 #[must_use = "TBID V1 verification result must be checked; an unchecked verification provides no security"]
 pub fn tbid_verify(
     public_key: &SignatureBytes,
@@ -113,8 +119,8 @@ pub fn tbid_verify(
     if public_key.len() != FORETIAS_TBID_V1_PUB_BYTES as usize {
         return Err(CryptoError::BadInput("public key length mismatch"));
     }
-    if sig.len() < FORETIAS_TBID_V1_SIG_BYTES as usize {
-        return Err(CryptoError::BadInput("signature too short"));
+    if sig.len() != FORETIAS_TBID_V1_SIG_BYTES as usize {
+        return Err(CryptoError::BadInput("signature length mismatch"));
     }
 
     // Reconstruct ForetiasTbidV1PubKey from raw bytes.
@@ -128,7 +134,7 @@ pub fn tbid_verify(
 
     // Reconstruct ForetiasTbidV1Sig from raw bytes.
     let mut sig_struct: ForetiasTbidV1Sig = unsafe { std::mem::zeroed() };
-    sig_struct.bytes[..sig.len()].copy_from_slice(sig);
+    sig_struct.bytes.copy_from_slice(&sig[..]);
     sig_struct.len = sig.len();
 
     // SAFETY: public_key_struct, msg, sig_struct buffers are valid and properly sized.
@@ -147,17 +153,33 @@ pub fn tbid_verify(
 /* ── TBID public key helpers ─────────────────────────── */
 
 /// Extract the Ed25519 public key (first 32 bytes) from a TBID V1 public key.
-pub fn tbid_ed25519_pub(public_key: &SignatureBytes) -> [u8; 32] {
+///
+/// # Errors
+///
+/// `CryptoError::BadInput` if `public_key` is not exactly 96 bytes.
+#[must_use = "TBID V1 public key parsing may fail if the byte length is not 96; the error must be handled"]
+pub fn tbid_ed25519_pub(public_key: &SignatureBytes) -> Result<[u8; 32], CryptoError> {
+    if public_key.len() != FORETIAS_TBID_V1_PUB_BYTES as usize {
+        return Err(CryptoError::BadInput("TBID public key must be 96 bytes"));
+    }
     let mut out = [0u8; 32];
     out.copy_from_slice(&public_key[..32]);
-    out
+    Ok(out)
 }
 
 /// Extract the SLH-DSA public key (bytes 32..96) from a TBID V1 public key.
-pub fn tbid_slh_dsa_pub(public_key: &SignatureBytes) -> [u8; 64] {
+///
+/// # Errors
+///
+/// `CryptoError::BadInput` if `public_key` is not exactly 96 bytes.
+#[must_use = "TBID V1 public key parsing may fail if the byte length is not 96; the error must be handled"]
+pub fn tbid_slh_dsa_pub(public_key: &SignatureBytes) -> Result<[u8; 64], CryptoError> {
+    if public_key.len() != FORETIAS_TBID_V1_PUB_BYTES as usize {
+        return Err(CryptoError::BadInput("TBID public key must be 96 bytes"));
+    }
     let mut out = [0u8; 64];
     out.copy_from_slice(&public_key[32..96]);
-    out
+    Ok(out)
 }
 
 /// Convert a TBID V1 public key byte vector to a `Tbid` struct.
