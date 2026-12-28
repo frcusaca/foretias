@@ -1111,7 +1111,7 @@ pub fn start_default_pool(
 /// Full-context pool constructor. Production callers (e.g. `TimeFamilyServer`)
 /// pass a dispatcher and [`AttestationHandles`] so task handlers can reach
 /// P2P (via `CommunerdetteLine`) and internal stamping. Test/placeholder
-/// callers pass `None`. `attestation` is shared with Calendar's tick-driven
+/// callers pass `None`. `attestation` is shared with Calendar's clock-driven
 /// scheduler so handler completions release in-flight slots.
 pub fn start_pool(
     calendar_lookup: Arc<parking_lot::RwLock<foretias_core::foretias::Calendar>>,

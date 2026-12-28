@@ -52,6 +52,8 @@ struct Peer {
     p2p_port: u16,
     dir: PathBuf,
     child: Option<Child>,
+    /// When the `serve` process was spawned (clock-chronon budget).
+    spawned: Instant,
 }
 
 impl Peer {
@@ -201,6 +203,7 @@ impl Swarm {
             std::fs::create_dir_all(dir.join("home")).expect("create peer dir");
             let log = File::create(dir.join("serve.log")).expect("create serve.log");
             let log_err = log.try_clone().expect("clone log handle");
+            let spawned = Instant::now();
             let child = Command::new(BIN)
                 .env("HOME", dir.join("home"))
                 .env("NO_COLOR", "1")
@@ -230,6 +233,7 @@ impl Swarm {
                 p2p_port,
                 dir,
                 child: Some(child),
+                spawned,
             });
             // Stagger joins slightly so peer 0 is listening before others dial.
             std::thread::sleep(Duration::from_millis(300));
@@ -374,6 +378,48 @@ fn attestation_count(calendar: &Path) -> u64 {
         .find_map(|l| l.strip_prefix("Total attestations:"))
         .and_then(|n| n.trim().parse().ok())
         .unwrap_or_else(|| panic!("inspect-attestations output unparseable:\n{out}"))
+}
+
+/// Chronon counts of one persisted calendar.
+#[derive(Debug, Clone, Copy)]
+struct ChrononSplit {
+    /// Chronons produced by the clock (daemon tick): `chronon_stamp_count == 0`.
+    clock: u64,
+    /// Chronons minted by a stamp (R9): the stamp is counted in its own record.
+    stamp_minted: u64,
+    /// External attestations recorded on this calendar's records.
+    attestations: u64,
+}
+
+/// Split a persisted calendar's records into clock vs stamp-minted chronons.
+///
+/// Chronomatter serializes production: a stamp increments the stamp counter
+/// and swaps it into the record it mints, so a daemon-tick record always
+/// carries `chronon_stamp_count == 0`.
+fn chronon_split(calendar: &Path) -> ChrononSplit {
+    let bytes = std::fs::read(calendar).expect("read persisted calendar");
+    let json: serde_json::Value = serde_json::from_slice(&bytes).expect("calendar is JSON");
+    let ticks = json["ticks"]
+        .as_array()
+        .expect("calendar has a ticks array");
+    let mut split = ChrononSplit {
+        clock: 0,
+        stamp_minted: 0,
+        attestations: 0,
+    };
+    for t in ticks {
+        if t["chronon_stamp_count"]
+            .as_u64()
+            .expect("chronon_stamp_count")
+            == 0
+        {
+            split.clock += 1;
+        } else {
+            split.stamp_minted += 1;
+        }
+        split.attestations += t["external_attestations"].as_array().map_or(0, |a| a.len()) as u64;
+    }
+    split
 }
 
 // ── Small utilities ──────────────────────────────────────────────────────────
@@ -534,11 +580,14 @@ fn swarm_calendars_record_external_attestations() {
     );
     std::thread::sleep(Duration::from_nanos(CHRONON_NS * CHRONONS));
     // Shutdown persists each calendar (R6) so inspect-attestations can read it.
+    let mut lifetimes = Vec::with_capacity(swarm.peers.len());
     for p in &mut swarm.peers {
         let st = p.sigterm_and_wait(Duration::from_secs(20));
         assert!(st.is_some(), "peer {} did not exit on SIGTERM", p.idx);
+        lifetimes.push(p.spawned.elapsed());
     }
-    for p in &swarm.peers {
+    let (mut clock_total, mut minted_total) = (0u64, 0u64);
+    for (p, lifetime) in swarm.peers.iter().zip(&lifetimes) {
         let cal = p
             .calendar_json()
             .unwrap_or_else(|| panic!("peer {} calendar not persisted", p.idx));
@@ -548,7 +597,43 @@ fn swarm_calendars_record_external_attestations() {
             "peer {} calendar must hold ≥1 external attestation after {CHRONONS} chronons, got {n}",
             p.idx
         );
+        // Stream I: chain growth is bounded by the clock plus the stamps
+        // actually requested — no feedback amplification.
+        let split = chronon_split(&cal);
+        let clock_budget = lifetime.as_nanos() / u128::from(CHRONON_NS) + 2;
+        eprintln!(
+            "peer {}: lifetime {:.1}s clock={} stamp_minted={} attestations={}",
+            p.idx,
+            lifetime.as_secs_f64(),
+            split.clock,
+            split.stamp_minted,
+            split.attestations
+        );
+        assert!(
+            u128::from(split.clock) <= clock_budget,
+            "peer {}: {} clock chronons in {lifetime:?} exceeds {clock_budget}",
+            p.idx,
+            split.clock
+        );
+        // At most one scheduled attestation (and so one recorded remote
+        // stamp) per clock chronon with --mutually-attest-every-chronons 1.
+        assert!(
+            split.attestations <= split.clock + 1,
+            "peer {}: {split:?} records more attestations than clock chronons",
+            p.idx
+        );
+        clock_total += split.clock;
+        minted_total += split.stamp_minted;
     }
+    // Every attestation run costs one local stamp on the initiator and one
+    // requested stamp on the target, and each peer schedules at most one run
+    // per clock chronon; this test stamps nothing itself.
+    let peers = swarm.peers.len() as u64;
+    assert!(
+        minted_total <= 2 * clock_total + peers,
+        "stamp-minted chronons {minted_total} exceed 2 x clock chronons {clock_total} (+{peers}): \
+         attestation stamps are amplifying"
+    );
 }
 
 // ── Stage (d): peer loss and shutdown persistence ────────────────────────────

@@ -2993,6 +2993,108 @@ mod tests {
         assert_eq!(attestation_runs_after_settle(&server).await, 1);
     }
 
+    // ── Stream I: only clock chronons drive attestation scheduling ──────────
+    //
+    // A stamp mints its own chronon (R9). Before Stream I every minted chronon
+    // also counted toward `every_n_chronons`, so each attestation stamp (local
+    // or requested by a peer) scheduled further attestations: a feedback loop
+    // that ran a 10-peer swarm at ~35 chronons/s with a 1 s chronon.
+
+    /// No eligible target: every due scheduling point is counted as
+    /// `no_candidates`, synchronously, with nothing left in flight.
+    struct NoAttestationTargets;
+    impl crate::calendar::AttestationTargets for NoAttestationTargets {
+        fn attestation_candidates(&self) -> Vec<Tbid> {
+            Vec::new()
+        }
+    }
+
+    fn server_attesting_every(every_n_chronons: u64) -> TimeFamilyServer {
+        let server = make_server();
+        server
+            .calendar()
+            .enable_mutual_attestation(every_n_chronons, std::sync::Arc::new(NoAttestationTargets));
+        server
+    }
+
+    /// Scheduling points that came due, whatever happened to them next.
+    fn attestation_due_points(server: &TimeFamilyServer) -> u64 {
+        let s = server.calendar().attestation_stats();
+        s.scheduled + s.skipped_busy + s.no_candidates
+    }
+
+    fn clock_chronon(server: &TimeFamilyServer) {
+        server
+            .chronomatter()
+            .daemon_tick()
+            .expect("daemon tick succeeds");
+    }
+
+    /// The attestation's own local stamp goes through `Chronomatter::stamp`.
+    #[test]
+    fn local_stamp_minted_chronons_never_schedule_attestation() {
+        let server = server_attesting_every(1);
+        clock_chronon(&server);
+        assert_eq!(attestation_due_points(&server), 1, "genesis clock chronon");
+        for i in 0..4 {
+            server
+                .chronomatter()
+                .stamp(
+                    format!("attest-{i}").into_bytes(),
+                    "chronon-attestation".into(),
+                )
+                .expect("stamp succeeds");
+        }
+        assert_eq!(
+            server.calendar().latest(),
+            Some(5),
+            "stamps still mint chronons (R9)"
+        );
+        assert_eq!(
+            attestation_due_points(&server),
+            1,
+            "a stamp-minted chronon must not schedule an attestation"
+        );
+    }
+
+    /// A peer's attestation reaches us as a plain `stamp` request.
+    #[test]
+    fn incoming_remote_stamp_never_schedules_attestation() {
+        let server = server_attesting_every(1);
+        clock_chronon(&server);
+        for i in 0..3 {
+            let params = serde_json::json!({"content": hex::encode(format!("remote-{i}"))});
+            let resp = handle_stamp(&server, params);
+            assert!(resp.error.is_none(), "stamp must succeed: {:?}", resp.error);
+        }
+        assert_eq!(server.calendar().latest(), Some(4));
+        assert_eq!(
+            attestation_due_points(&server),
+            1,
+            "an incoming stamp request must not schedule an attestation"
+        );
+    }
+
+    /// Clock (C) and stamp (S) chronons interleaved: C S S C S C C. Four
+    /// clock chronons with `every_n_chronons = 2` are exactly two due points.
+    #[test]
+    fn every_n_chronons_counts_only_clock_chronons() {
+        let server = server_attesting_every(2);
+        for step in "CSSCSCC".chars() {
+            match step {
+                'C' => clock_chronon(&server),
+                _ => {
+                    let _ = server
+                        .chronomatter()
+                        .stamp(b"user".to_vec(), "e".into())
+                        .expect("stamp succeeds");
+                }
+            }
+        }
+        assert_eq!(server.calendar().latest(), Some(7));
+        assert_eq!(attestation_due_points(&server), 2);
+    }
+
     #[test]
     fn handle_stamp_my_chronon_block_missing_requester_tbid_returns_error() {
         let server = make_server();

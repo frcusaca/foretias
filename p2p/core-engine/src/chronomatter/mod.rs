@@ -588,6 +588,8 @@ impl Chronomatter {
 
         let record = self.build_tick_record(tick, new_pub)?;
         self.notify_observer(tick, &new_pub, &record);
+        // Only the clock produces clock chronons; `stamp` never reaches here.
+        self.tick_observer.on_clock_chronon(TickNumber(tick));
         info!(tick = tick, "Tick #{}", tick);
 
         Ok(())
@@ -874,5 +876,43 @@ mod tests {
         // 2 pair checks (1→2, 2→3) = 2
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|&v| v));
+    }
+
+    /// Records which chronons reach each observer hook.
+    #[derive(Default)]
+    struct HookLog {
+        advanced: parking_lot::Mutex<Vec<u64>>,
+        clock: parking_lot::Mutex<Vec<u64>>,
+    }
+    impl TickObserver for HookLog {
+        fn on_tick_advance(&self, chronon_number: TickNumber, _: &[u8], _: &ChrononRecord) {
+            self.advanced.lock().push(chronon_number.0);
+        }
+        fn on_clock_chronon(&self, chronon_number: TickNumber) {
+            self.clock.lock().push(chronon_number.0);
+        }
+    }
+
+    /// Stream I: the clock hook fires for daemon ticks only, after the record;
+    /// stamp-minted chronons are recorded but never reported as clock chronons.
+    #[test]
+    fn clock_hook_fires_only_for_daemon_ticks() {
+        let log = Arc::new(HookLog::default());
+        let crypto: Arc<dyn crate::crypto_server::CryptoServer> =
+            Arc::from(crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519).unwrap());
+        let cm = Chronomatter::new(
+            1_000_000_000,
+            Arc::clone(&log) as Arc<dyn TickObserver>,
+            crypto,
+        )
+        .unwrap();
+        cm.daemon_tick().unwrap(); // 1 clock
+        let _ = cm.stamp(b"a".to_vec(), "e".into()).unwrap(); // 2 stamp
+        let _ = cm.stamp(b"b".to_vec(), "e".into()).unwrap(); // 3 stamp
+        cm.daemon_tick().unwrap(); // 4 clock
+        let _ = cm.stamp(b"c".to_vec(), "e".into()).unwrap(); // 5 stamp
+        cm.daemon_tick().unwrap(); // 6 clock
+        assert_eq!(*log.advanced.lock(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(*log.clock.lock(), vec![1, 4, 6]);
     }
 }

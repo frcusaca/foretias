@@ -18,10 +18,12 @@
 //! receive peer-pool change notifications via [`PeerChangeCallback`] from
 //! Communerd. Priorities 1–2 are synchronous (Chronomatter ticks the calendar
 //! directly) and cannot be starved by mirror/replication work. Priority 3
-//! (mutual attestation) is *decided* synchronously on the tick path — every
-//! `every_n_chronons` ticks, see `calendar::attestation` — but *executed* on
-//! the task queue, bounded by an in-flight cap that skips rather than queues,
-//! so it can never delay priorities 1–2.
+//! (mutual attestation) is *decided* synchronously on the clock-chronon path —
+//! every `every_n_chronons` clock chronons, see `calendar::attestation` — but
+//! *executed* on the task queue, bounded by an in-flight cap that skips rather
+//! than queues, so it can never delay priorities 1–2. Only clock chronons
+//! (`TickObserver::on_clock_chronon`) count: a stamp mints a chronon too (R9),
+//! and counting those would let attestation stamps schedule more attestations.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -195,9 +197,10 @@ impl Calendar {
         self.attestation_wired.load(Ordering::Acquire)
     }
 
-    /// Enable tick-driven mutual attestation (COMBINED_GROUP4_SPEC §5.3):
-    /// every `every_n_chronons` recorded ticks, one target from `targets` is
-    /// attested. `every_n_chronons == 0` disables scheduling.
+    /// Enable clock-driven mutual attestation (COMBINED_GROUP4_SPEC §5.3):
+    /// every `every_n_chronons` clock chronons, one target from `targets` is
+    /// attested. Stamp-minted chronons never count. `every_n_chronons == 0`
+    /// disables scheduling.
     pub fn enable_mutual_attestation(
         &self,
         every_n_chronons: u64,
@@ -226,10 +229,10 @@ impl Calendar {
         self.attestation.in_flight_count()
     }
 
-    /// Priority-3 scheduling point, called after a tick is recorded and the
-    /// calendar lock is released. Cheap when not due; never blocks on I/O.
+    /// Priority-3 scheduling point, called once per clock chronon after its
+    /// record is appended. Cheap when not due; never blocks on I/O.
     fn schedule_attestation(&self, chronon_number: u64, own_tbid: &Tbid) {
-        if !self.attestation.record_tick() {
+        if !self.attestation.record_clock_chronon() {
             return;
         }
         let Some(targets) = self.attestation_targets.read().clone() else {
@@ -408,8 +411,12 @@ impl TickObserver for Calendar {
                 );
             }
         }
+    }
 
-        // Priority 3: mutual attestation scheduling (bounded, skip-if-busy).
+    fn on_clock_chronon(&self, chronon_number: TickNumber) {
+        // Priority 3: mutual attestation scheduling (bounded, skip-if-busy),
+        // counted in clock chronons only.
+        let own_tbid = *self.inner.read().tbid();
         self.schedule_attestation(chronon_number.0, &own_tbid);
     }
 }
@@ -599,13 +606,19 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 
-    // ── Local Swarm Enablement R4: tick-driven attestation scheduling ──────
+    // ── Local Swarm Enablement R4 / Stream I: clock-driven attestation scheduling ──
 
     struct StaticTargets(Vec<Tbid>);
     impl AttestationTargets for StaticTargets {
         fn attestation_candidates(&self) -> Vec<Tbid> {
             self.0.clone()
         }
+    }
+
+    /// Record chronon `n` as a clock (daemon) chronon, as Chronomatter does.
+    fn clock_chronon(cal: &Calendar, n: u64) {
+        cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+        cal.on_clock_chronon(TickNumber(n));
     }
 
     async fn wait_for(predicate: impl Fn() -> bool) -> bool {
@@ -627,7 +640,7 @@ mod tests {
         cal.enable_mutual_attestation(2, Arc::new(StaticTargets(peers)));
 
         for n in 1..=6 {
-            cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+            clock_chronon(&cal, n);
             // Let the placeholder worker finish so the in-flight slot frees.
             assert!(wait_for(|| cal.attestation_in_flight() == 0).await);
         }
@@ -642,24 +655,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn attestation_schedules_on_recorded_tick_count_despite_gaps() {
-        // Stamps consume chronon numbers, so recorded ticks can be all odd.
+    async fn attestation_counts_clock_chronons_despite_stamp_minted_gaps() {
+        // Stamps mint chronons (R9): here the clock produced the odd chronons
+        // and stamps the even ones. Only the four clock chronons count.
         let own = Tbid::from_raw([0x12; 96]);
         let cal = Calendar::new(own, "attest-gaps");
         cal.start_task_queue();
         cal.enable_mutual_attestation(2, Arc::new(StaticTargets(vec![Tbid::from_raw([0x13; 96])])));
-        for n in [1u64, 3, 5, 7] {
-            cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+        for n in 1u64..=7 {
+            if n % 2 == 1 {
+                clock_chronon(&cal, n);
+            } else {
+                cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+            }
             assert!(wait_for(|| cal.attestation_in_flight() == 0).await);
         }
         assert_eq!(cal.attestation_stats().scheduled, 2);
+        assert_eq!(cal.latest(), Some(7), "every chronon is still recorded");
+    }
+
+    /// Stream I: recording a chronon without the clock hook (a stamp-minted
+    /// chronon) never reaches a scheduling point.
+    #[test]
+    fn recorded_chronons_without_clock_hook_never_schedule() {
+        let cal = Calendar::new(Tbid::from_raw([0x14; 96]), "attest-stamps");
+        cal.enable_mutual_attestation(1, Arc::new(StaticTargets(vec![Tbid::from_raw([0x15; 96])])));
+        for n in 1..=5 {
+            cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+        }
+        let stats = cal.attestation_stats();
+        assert_eq!(
+            stats.scheduled + stats.skipped_busy + stats.no_candidates,
+            0
+        );
+        assert_eq!(cal.latest(), Some(5));
     }
 
     #[test]
     fn attestation_disabled_by_default() {
         let cal = Calendar::new(Tbid::from_raw([0x0F; 96]), "attest-off");
         for n in 1..=4 {
-            cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+            clock_chronon(&cal, n);
         }
         assert_eq!(cal.attestation_stats().scheduled, 0);
     }
@@ -670,7 +706,7 @@ mod tests {
         let cal = Calendar::new(Tbid::from_raw([0x10; 96]), "attest-noqueue");
         cal.enable_mutual_attestation(1, Arc::new(StaticTargets(vec![Tbid::from_raw([0x11; 96])])));
         for n in 1..=3 {
-            cal.on_tick_advance(TickNumber(n), &[0u8; 32], &make_tick(n));
+            clock_chronon(&cal, n);
         }
         assert_eq!(cal.attestation_in_flight(), 0);
         assert_eq!(cal.latest(), Some(3));

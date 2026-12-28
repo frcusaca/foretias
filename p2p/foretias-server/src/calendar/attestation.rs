@@ -1,10 +1,14 @@
 //! Priority-3 mutual-attestation scheduling (COMBINED_GROUP4_SPEC §5.3).
 //!
 //! Calendar decides locally when to attest ("Initiation is local"): every
-//! `MutualAttestConfig.every_n_chronons` recorded ticks it picks one remote
-//! TBID and enqueues `CalendarTask::DoChrononAttestation`. Recorded ticks
-//! are counted rather than tested by chronon number, because stamps consume
-//! chronon numbers and leave gaps in the recorded sequence. This module holds
+//! `MutualAttestConfig.every_n_chronons` clock chronons it picks one remote
+//! TBID and enqueues `CalendarTask::DoChrononAttestation`. Clock chronons are
+//! counted rather than tested by chronon number, because stamps mint chronons
+//! too (R9) and leave gaps between clock chronon numbers. Stamp-minted
+//! chronons are never counted: each attestation stamps locally and on its
+//! target, so counting them would make attestations schedule attestations
+//! (Stream I: a 10-peer swarm ran at ~35 chronons/s on a 1 s chronon). This
+//! module holds
 //! the pure scheduling decision and its bookkeeping so it can be unit-tested
 //! without a network; the task handler lives in `task_queue`.
 //!
@@ -43,7 +47,7 @@ impl AttestationTargets for crate::communerd::Communerd {
 /// Read-only counters describing attestation activity.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct AttestationStats {
-    /// Attestations enqueued by the tick-driven scheduler.
+    /// Attestations enqueued by the clock-driven scheduler.
     pub scheduled: u64,
     /// Scheduling points skipped because the in-flight set was full.
     pub skipped_busy: u64,
@@ -70,13 +74,13 @@ pub enum AttestationOutcome {
     Failed,
 }
 
-/// Tick-driven scheduler state shared by Calendar (scheduling) and the
+/// Clock-driven scheduler state shared by Calendar (scheduling) and the
 /// worker pool (completion).
 #[derive(Debug)]
 pub struct AttestationScheduler {
     /// 0 disables scheduling.
     every_n_chronons: AtomicU64,
-    ticks_recorded: AtomicU64,
+    clock_chronons: AtomicU64,
     max_in_flight: usize,
     in_flight: parking_lot::Mutex<HashSet<Tbid>>,
     round_robin: AtomicUsize,
@@ -100,7 +104,7 @@ impl AttestationScheduler {
     pub fn new(every_n_chronons: u64, max_in_flight: usize) -> Self {
         Self {
             every_n_chronons: AtomicU64::new(every_n_chronons),
-            ticks_recorded: AtomicU64::new(0),
+            clock_chronons: AtomicU64::new(0),
             max_in_flight: max_in_flight.max(1),
             in_flight: parking_lot::Mutex::new(HashSet::new()),
             round_robin: AtomicUsize::new(0),
@@ -125,14 +129,15 @@ impl AttestationScheduler {
         self.every_n_chronons.load(Ordering::Relaxed)
     }
 
-    /// Count one recorded tick; true when it is a scheduling point (every
-    /// `every_n_chronons`-th recorded tick). Always false while disabled.
-    pub fn record_tick(&self) -> bool {
+    /// Count one clock chronon; true when it is a scheduling point (every
+    /// `every_n_chronons`-th clock chronon). Always false while disabled.
+    /// Stamp-minted chronons must not be counted here (Stream I).
+    pub fn record_clock_chronon(&self) -> bool {
         let every_n = self.every_n_chronons();
         if every_n == 0 {
             return false;
         }
-        let count = self.ticks_recorded.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = self.clock_chronons.fetch_add(1, Ordering::Relaxed) + 1;
         count.is_multiple_of(every_n)
     }
 
@@ -220,9 +225,9 @@ mod tests {
         Tbid::from_raw([b; 96])
     }
 
-    /// Drive one recorded tick; returns the selected target if due.
+    /// Drive one clock chronon; returns the selected target if due.
     fn tick(s: &AttestationScheduler, candidates: &[Tbid]) -> Option<Tbid> {
-        if s.record_tick() {
+        if s.record_clock_chronon() {
             s.select_target(&tbid(1), candidates)
         } else {
             None
@@ -241,7 +246,7 @@ mod tests {
     #[test]
     fn due_every_n_recorded_ticks() {
         let s = AttestationScheduler::new(3, 8);
-        let due: Vec<bool> = (0..9).map(|_| s.record_tick()).collect();
+        let due: Vec<bool> = (0..9).map(|_| s.record_clock_chronon()).collect();
         assert_eq!(
             due,
             vec![false, false, true, false, false, true, false, false, true]
