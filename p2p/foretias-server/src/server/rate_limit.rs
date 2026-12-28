@@ -182,14 +182,111 @@ impl StampRateLimiter {
     /// # Errors
     /// [`StampRefusal`] when the stamp must be refused.
     pub fn check(&self, source: StampSource) -> Result<(), StampRefusal> {
-        let _ = source;
+        if self.source == ChrononSource::Serialized
+            && !self.config.serialized_accept_remote
+            && !source.is_local()
+        {
+            debug!(
+                ?source,
+                "stamp refused: serialized family accepts local stamps only"
+            );
+            return Err(StampRefusal::RemoteRefused);
+        }
+        // Without a time reading no bucket can be refilled: refuse (fail closed).
+        let Ok(now) = self.clock.now_ns() else {
+            return Err(StampRefusal::RateLimited {
+                retry_after_ms: 1_000,
+            });
+        };
+        let (rate, burst) = self.limits_for(source);
+
+        let mut state = self.state.lock();
+        let LimiterState { buckets, minted } = &mut *state;
+        if !buckets.contains_key(&source) && buckets.len() >= self.config.max_sources.max(1) {
+            evict_least_recently_used(buckets);
+        }
+        let bucket = buckets
+            .entry(source)
+            .or_insert_with(|| Bucket::full(burst, now));
+        bucket.last_used_ns = now;
+        bucket.refill(rate, burst, now);
+        if let Err(retry_after_ms) = bucket.take(rate) {
+            self.note_refusal(source, bucket, now);
+            return Err(StampRefusal::RateLimited { retry_after_ms });
+        }
+        if self.source == ChrononSource::Serialized {
+            if let Err(retry_after_ms) = minted.admit(
+                now,
+                self.config.minted_window_ns.max(1),
+                self.config.max_minted_per_window,
+            ) {
+                self.note_refusal(source, bucket, now);
+                return Err(StampRefusal::RateLimited { retry_after_ms });
+            }
+        }
         Ok(())
+    }
+
+    /// `(rate_per_s, burst)` for `source`; loopback clients get the multiple.
+    fn limits_for(&self, source: StampSource) -> (u32, u32) {
+        let (rate, burst) = (self.config.rate_per_s.max(1), self.config.burst.max(1));
+        if source.is_local() {
+            (
+                rate.saturating_mul(LOOPBACK_MULTIPLIER),
+                burst.saturating_mul(LOOPBACK_MULTIPLIER),
+            )
+        } else {
+            (rate, burst)
+        }
+    }
+
+    /// DEBUG per refusal; INFO summary per source at most once per interval.
+    fn note_refusal(&self, source: StampSource, bucket: &mut Bucket, now: u64) {
+        bucket.refused_since_report += 1;
+        debug!(?source, "stamp refused: rate limited");
+        if now.saturating_sub(bucket.last_report_ns) >= self.report_interval_ns {
+            info!(
+                ?source,
+                refused = bucket.refused_since_report,
+                "stamps rate limited since last report"
+            );
+            bucket.refused_since_report = 0;
+            bucket.last_report_ns = now;
+        }
     }
 
     /// Number of sources currently tracked (RL-3).
     #[must_use]
     pub fn tracked_sources(&self) -> usize {
         self.state.lock().buckets.len()
+    }
+}
+
+/// Drop the least recently used source (RL-3).
+fn evict_least_recently_used(buckets: &mut HashMap<StampSource, Bucket>) {
+    let oldest = buckets
+        .iter()
+        .min_by_key(|(_, b)| b.last_used_ns)
+        .map(|(source, _)| *source);
+    if let Some(source) = oldest {
+        buckets.remove(&source);
+    }
+}
+
+impl MintedWindow {
+    /// Count one stamp-minted chronon in the current window, or refuse with
+    /// the milliseconds until the window ends.
+    fn admit(&mut self, now: u64, window_ns: u64, cap: u32) -> Result<(), u64> {
+        if now.saturating_sub(self.start_ns) >= window_ns {
+            self.start_ns = now;
+            self.count = 0;
+        }
+        if self.count >= cap {
+            let remaining_ns = (self.start_ns + window_ns).saturating_sub(now);
+            return Err(remaining_ns.div_ceil(1_000_000).max(1));
+        }
+        self.count += 1;
+        Ok(())
     }
 }
 
@@ -200,6 +297,37 @@ struct Bucket {
     last_used_ns: u64,
     refused_since_report: u64,
     last_report_ns: u64,
+}
+
+impl Bucket {
+    fn full(burst: u32, now: u64) -> Self {
+        Self {
+            milli_tokens: u128::from(burst) * MILLI,
+            last_refill_ns: now,
+            last_used_ns: now,
+            refused_since_report: 0,
+            last_report_ns: 0,
+        }
+    }
+
+    fn refill(&mut self, rate_per_s: u32, burst: u32, now: u64) {
+        let elapsed = u128::from(now.saturating_sub(self.last_refill_ns));
+        let added = elapsed * u128::from(rate_per_s) * MILLI / NS_PER_S;
+        self.milli_tokens = (self.milli_tokens + added).min(u128::from(burst) * MILLI);
+        self.last_refill_ns = now;
+    }
+
+    /// Take one token, or return the milliseconds until one is available.
+    fn take(&mut self, rate_per_s: u32) -> Result<(), u64> {
+        if self.milli_tokens >= MILLI {
+            self.milli_tokens -= MILLI;
+            return Ok(());
+        }
+        // `rate_per_s` tokens per second is `rate_per_s` milli-tokens per ms.
+        let deficit = MILLI - self.milli_tokens;
+        let ms = deficit.div_ceil(u128::from(rate_per_s.max(1)));
+        Err(u64::try_from(ms).unwrap_or(u64::MAX).max(1))
+    }
 }
 
 #[cfg(test)]

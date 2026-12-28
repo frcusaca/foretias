@@ -84,6 +84,26 @@ enum Commands {
         /// Maximum number of peers to auto-discover from DHT (default: 13)
         #[arg(long, default_value_t = 13)]
         max_discovered_peers: usize,
+        /// Inbound stamp requests per second per source (libp2p peer or remote IP);
+        /// loopback clients get 10x. Refused stamps get JSON-RPC -32005 with retry_after_ms.
+        #[arg(long, default_value_t = foretias_server::server::rate_limit::DEFAULT_STAMP_RATE_PER_S,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        stamp_rate: u32,
+        /// Inbound stamp burst per source (loopback clients get 10x).
+        #[arg(long, default_value_t = foretias_server::server::rate_limit::DEFAULT_STAMP_BURST,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        stamp_burst: u32,
+        /// Serialized source only: at most this many stamp-minted chronons per
+        /// reference window. A serialized family has no clock chronon, so the window
+        /// is one second (this is the family's maximum chronons per second).
+        #[arg(long, default_value_t = foretias_server::server::rate_limit::DEFAULT_MAX_MINTED_PER_WINDOW,
+              value_parser = clap::value_parser!(u32).range(1..))]
+        max_minted_per_chronon: u32,
+        /// Serialized source only (--serialized or --chronon-ns 0): also accept stamps
+        /// from remote sources (default: local clients only, because every stamp grows
+        /// a serialized chain). Ignored for an oscillator family.
+        #[arg(long)]
+        serialized_accept_remote: bool,
     },
     /// Stamp content via TimeFamilyServer
     Stamp {
@@ -345,6 +365,9 @@ struct ServeConfig {
     dht_bootstrap: Vec<String>,
     #[builder(default = default_max_discovered_peers())]
     max_discovered_peers: usize,
+    /// Inbound stamp limits (`--stamp-rate`, `--stamp-burst`, …; spec §8.6).
+    #[builder(default)]
+    stamp_rate_limit: foretias_server::server::StampRateLimitConfig,
 }
 
 impl ServeConfig {
@@ -602,7 +625,8 @@ fn print_server_status(
 
 async fn cmd_serve(config: ServeConfig) -> Result<(), Box<dyn std::error::Error>> {
     let (addr, chronon_ns, time_family_cfg) = build_time_family_config(&config)?;
-    let server = create_server(&config, &addr, chronon_ns)?;
+    let server =
+        create_server(&config, &addr, chronon_ns)?.with_stamp_rate_limit(config.stamp_rate_limit);
 
     let server = if config.has_p2p_intent() {
         Arc::new(server.with_communerd(time_family_cfg.communerd.clone()))
@@ -1057,6 +1081,10 @@ async fn cmd_serve_main(cmd: Commands) -> Result<(), Box<dyn std::error::Error>>
         dht_namespace,
         dht_bootstrap,
         max_discovered_peers,
+        stamp_rate,
+        stamp_burst,
+        max_minted_per_chronon,
+        serialized_accept_remote,
     } = cmd
     else {
         unreachable!()
@@ -1077,6 +1105,13 @@ async fn cmd_serve_main(cmd: Commands) -> Result<(), Box<dyn std::error::Error>>
         dht_namespace,
         dht_bootstrap,
         max_discovered_peers,
+        stamp_rate_limit: foretias_server::server::StampRateLimitConfig {
+            rate_per_s: stamp_rate,
+            burst: stamp_burst,
+            max_minted_per_window: max_minted_per_chronon,
+            serialized_accept_remote,
+            ..foretias_server::server::StampRateLimitConfig::default()
+        },
     })
     .await
 }
