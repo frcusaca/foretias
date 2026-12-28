@@ -111,6 +111,16 @@ These were found while refreshing the index. Nothing was ticked or unticked to "
 **Dependencies:** none for review; several gaps close via 0 and 0a.
 **Description:** Human-requested use-case documentation in three layers (human application, time-family APIs, P2P network), graded by Grade of Service, across scale classes from embedded (PCIe) to interplanetary.
 
+### 0c. Chronon Semantics and Synchronicity — **SPECIFIED (initial draft), awaiting human review**
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| `specs/CHRONON_SYNCHRONICITY_SPEC.md` | — | — | Initial draft 2026-12-28; Q1–Q17 open (§O) |
+| `specs/CHRONON_SYNCHRONICITY_PLAN.md` | Phases 0–12 | — | B1 (timer-driven chronons in today's format) + inbound stamp rate limit recommended first |
+
+**Dependencies:** none for B1/rate limit; L2–L4 synchronicity after CNSA 2.0 Phase 4.
+**Description:** Human definition 2026-12-28: a chronon is the smallest unit of time of a time being; all events between clock ticks are signed to it. Chronon descriptor shared per family, human-facing explanation, inter-family chronon mapping (incl. event-driven and relativistic clocks), and the attestation progression L0 single-direction → L1 mutual → L2 pairwise synchronicity → L3 n-way mutual → L4 n-way synchronicity (best-effort rounds with explicit partial outcomes).
+
 ---
 
 ## TIER 2 — HIGH PRIORITY (blocked on Group 7 completion)
