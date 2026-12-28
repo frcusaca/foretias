@@ -1477,8 +1477,14 @@ mod tests {
             .unwrap_or(false)
     }
 
+    /// Historical v1 per-stamp vector (Stream E, LOCAL_SWARM_ENABLEMENT R9),
+    /// captured before chronon semantics (B1, CHRONON_SYNCHRONICITY_SPEC §8.2)
+    /// when a stamp minted its own chronon. The fixture stays byte-identical.
+    /// The signature checks remain valid under B1 (pen k signs a stamp at k,
+    /// record k carries pen k); the `chronon_stamp_count == 1` assertion is
+    /// historical: under B1 record k+1, not record k, commits pen k's count.
     #[test]
-    fn swarm_kat_stamp_is_signed_by_its_own_chronon_record() {
+    fn swarm_kat_v1_per_stamp_historical_vector() {
         // Captured from a real `serve` swarm: stamp at chronon 79.
         let kat: serde_json::Value =
             serde_json::from_str(include_str!("testdata/swarm_recon_kat.json")).expect("kat");
@@ -1494,7 +1500,7 @@ mod tests {
         assert_eq!(foretis.signing_chronon(), own.chronon_number);
         assert_eq!(
             own.chronon_stamp_count, 1,
-            "the stamp is counted in its own record"
+            "historical (per-stamp chronons): the stamp was counted in its own record"
         );
         assert!(stamp_verifies_under(&*server, &foretis, &sig, &own));
         assert!(
@@ -1503,8 +1509,11 @@ mod tests {
         );
     }
 
+    /// Human definition (2026-12-28): "Between clock ticks, every single event
+    /// is signed to that chronon." Ticks 1, 2; a stamp lands in chronon 2 and
+    /// is signed by pen 2 (record 2); tick 3's record commits pen 2's count.
     #[test]
-    fn chronomatter_stamp_between_ticks_is_signed_by_its_own_record() {
+    fn chronomatter_stamp_between_ticks_is_signed_by_its_chronon_record() {
         use crate::chronomatter::Chronomatter;
         use crate::foretias::callbacks::TickObserver;
         use crate::foretias::types::TickNumber;
@@ -1530,24 +1539,24 @@ mod tests {
         cm.daemon_tick().expect("tick 1");
         cm.daemon_tick().expect("tick 2");
         let stamped = cm.stamp(b"r9".to_vec(), "e".into()).expect("stamp");
-        cm.daemon_tick().expect("tick 4");
+        cm.daemon_tick().expect("tick 3");
 
         let records = capture.0.lock().clone();
         let numbers: Vec<u64> = records.iter().map(|r| r.chronon_number).collect();
-        assert_eq!(numbers, vec![1, 2, 3, 4], "a stamp gets a chronon record");
+        assert_eq!(numbers, vec![1, 2, 3], "a stamp never adds a chronon record");
         let k = stamped.foretis.signing_chronon();
-        assert_eq!(k, 3);
-        let own = &records[2];
+        assert_eq!(k, 2);
+        let own = &records[1];
         assert_eq!(own.chronon_number, k);
-        assert_eq!(own.chronon_stamp_count, 1);
-        assert_eq!(records[3].chronon_stamp_count, 0);
+        assert_eq!(own.chronon_stamp_count, 0);
+        assert_eq!(records[2].chronon_stamp_count, 1, "record k+1 commits pen k's count");
         assert!(stamp_verifies_under(
             &*server,
             &stamped.foretis,
             &stamped.signature_bytes,
             own
         ));
-        for other in [&records[1], &records[3]] {
+        for other in [&records[0], &records[2]] {
             assert!(!stamp_verifies_under(
                 &*server,
                 &stamped.foretis,

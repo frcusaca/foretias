@@ -2993,12 +2993,14 @@ mod tests {
         assert_eq!(attestation_runs_after_settle(&server).await, 1);
     }
 
-    // ── Stream I: only clock chronons drive attestation scheduling ──────────
+    // ── Stream I / B1: only clock chronons drive attestation scheduling ─────
     //
-    // A stamp mints its own chronon (R9). Before Stream I every minted chronon
-    // also counted toward `every_n_chronons`, so each attestation stamp (local
-    // or requested by a peer) scheduled further attestations: a feedback loop
-    // that ran a 10-peer swarm at ~35 chronons/s with a 1 s chronon.
+    // Before Stream I a stamp minted its own chronon (R9) and every minted
+    // chronon counted toward `every_n_chronons`: a feedback loop that ran a
+    // 10-peer swarm at ~35 chronons/s with a 1 s chronon. Under B1
+    // (CHRONON_SYNCHRONICITY_SPEC §8.2, human definition 2026-12-28: "Between
+    // clock ticks, every single event is signed to that chronon") stamps of an
+    // oscillator family never mint chronons at all; these tests pin both.
 
     /// No eligible target: every due scheduling point is counted as
     /// `no_candidates`, synchronously, with nothing left in flight.
@@ -3047,8 +3049,8 @@ mod tests {
         }
         assert_eq!(
             server.calendar().latest(),
-            Some(5),
-            "stamps still mint chronons (R9)"
+            Some(1),
+            "stamps are signed to the open chronon; they never mint one (B1)"
         );
         assert_eq!(
             attestation_due_points(&server),
@@ -3067,12 +3069,32 @@ mod tests {
             let resp = handle_stamp(&server, params);
             assert!(resp.error.is_none(), "stamp must succeed: {:?}", resp.error);
         }
-        assert_eq!(server.calendar().latest(), Some(4));
+        assert_eq!(server.calendar().latest(), Some(1));
         assert_eq!(
             attestation_due_points(&server),
             1,
             "an incoming stamp request must not schedule an attestation"
         );
+    }
+
+    /// Spec §8.4: tick-rate exhaustion is closed structurally. Remote `stamp`
+    /// requests to an oscillator family never change its `tick_count`; every
+    /// stamp carries the open chronon's number.
+    #[test]
+    fn remote_stamps_do_not_change_tick_count_of_oscillator_family() {
+        let server = make_server();
+        clock_chronon(&server);
+        clock_chronon(&server);
+        let tick_count = || server.calendar().inner().read().tick_count();
+        let before = tick_count();
+        for i in 0..50 {
+            let params = serde_json::json!({"content": hex::encode(format!("peer-{i}"))});
+            let resp = handle_stamp(&server, params);
+            let result = resp.result.expect("stamp succeeds");
+            assert_eq!(result["foretis"]["chronon_number"], 2, "stamp {i} in chronon 2");
+        }
+        assert_eq!(tick_count(), before);
+        assert_eq!(server.chronomatter().current_tick(), 2);
     }
 
     /// Clock (C) and stamp (S) chronons interleaved: C S S C S C C. Four
@@ -3091,7 +3113,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(server.calendar().latest(), Some(7));
+        assert_eq!(server.calendar().latest(), Some(4), "four clock chronons only");
         assert_eq!(attestation_due_points(&server), 2);
     }
 

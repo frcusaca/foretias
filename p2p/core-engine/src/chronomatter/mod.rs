@@ -223,6 +223,12 @@ impl Chronomatter {
         Ok(sig.bytes.to_vec())
     }
 
+    /// Public keys of the pens this Chronomatter can still sign with.
+    #[cfg(test)]
+    fn retained_pen_public_keys(&self) -> Vec<[u8; 32]> {
+        self.keypairs.read().iter().map(|kp| kp.pub_key).collect()
+    }
+
     fn keypair_pub(&self, relative_idx: usize) -> Option<[u8; 32]> {
         let keypairs = self.keypairs.read();
         let len = keypairs.len();
@@ -697,14 +703,19 @@ mod tests {
         assert_eq!(calendar.read().ticks.len(), 1);
     }
 
+    /// Human definition (2026-12-28): "A Chronon has always been the smallest
+    /// unit of time for a time being. Between clock ticks, every single event
+    /// is signed to that chronon." Two stamps with no clock tick between them
+    /// share chronon 1 (the first stamp opened genesis); the chain does not grow.
     #[test]
     fn two_stamps_share_same_tick_if_no_daemon_advance() {
         let (cm, _last, calendar) = make_chronomatter();
         let f1 = cm.stamp(b"one".to_vec(), "e1".to_string()).unwrap();
         let f2 = cm.stamp(b"two".to_vec(), "e2".to_string()).unwrap();
         assert_eq!(f1.foretis.chronon_number, 1);
-        assert_eq!(f2.foretis.chronon_number, 2);
-        assert_eq!(calendar.read().ticks.len(), 2);
+        assert_eq!(f2.foretis.chronon_number, 1);
+        assert_ne!(f1.signature_bytes, f2.signature_bytes);
+        assert_eq!(calendar.read().ticks.len(), 1);
     }
 
     #[test]
@@ -824,11 +835,13 @@ mod tests {
         assert!(results.is_empty());
     }
 
-    /// R9 probe: stamps racing daemon ticks must still give every chronon a
-    /// record, each stamp must verify under its own chronon's key, and the
-    /// chain must stay intact.
+    /// Spec §8.2 item 9: the production lock serialises stamp and tick, so a
+    /// stamp racing the clock lands in whichever chronon held the lock first
+    /// and is signed by that chronon's pen. The chain grows by clock ticks
+    /// only (plus genesis, if a stamp opened it), and every stamp verifies
+    /// under its own chronon's record.
     #[test]
-    fn concurrent_stamps_and_ticks_keep_chronon_records_consistent() {
+    fn stamp_races_tick_lands_in_one_chronon() {
         const ROUNDS: usize = 300;
         let (cm, _last, calendar) = make_chronomatter();
         let stamps = std::thread::scope(|s| {
@@ -843,27 +856,213 @@ mod tests {
             ticker.join().expect("ticker thread");
             stamps
         });
+        cm.daemon_tick().unwrap(); // close the last chronon so its count is committed
         let cal = calendar.read();
         let numbers: Vec<u64> = cal.ticks.iter().map(|t| t.chronon_number).collect();
-        let expected: Vec<u64> = (1..=(2 * ROUNDS) as u64).collect();
-        assert_eq!(
-            numbers, expected,
-            "every chronon (stamp or tick) has a record"
+        let len = numbers.len();
+        assert!(
+            len == ROUNDS + 1 || len == ROUNDS + 2,
+            "chain grows by clock ticks only (+1 if a stamp opened genesis): {len}"
         );
+        let expected: Vec<u64> = (1..=len as u64).collect();
+        assert_eq!(numbers, expected, "no gaps, no duplicates");
+        let committed: u64 = cal.ticks.iter().map(|t| t.chronon_stamp_count).sum();
+        assert_eq!(committed, ROUNDS as u64, "records k+1 commit every pen-k stamp");
         for (i, stamped) in stamps.iter().enumerate() {
-            let valid = cm
-                .verify(
+            let k = stamped.foretis.signing_chronon();
+            for rec in cal.ticks.iter() {
+                let verifies = crate::foretias::tick::verify(
+                    cm.crypto.as_ref(),
                     &stamped.foretis,
                     &stamped.signature_bytes,
                     &stamped.signature_algorithm,
                     format!("c{i}").as_bytes(),
-                    &*cal,
+                    &SingleRecord(rec),
                 )
-                .unwrap();
-            assert!(valid, "stamp {i} verifies under its own chronon record");
+                .unwrap_or(false);
+                assert_eq!(
+                    verifies,
+                    rec.chronon_number == k,
+                    "stamp {i} (chronon {k}) verifies under record {} only",
+                    rec.chronon_number
+                );
+            }
         }
         let pairs = cm.integrity_check(&*cal, None, None).unwrap();
         assert!(pairs.iter().all(|&v| v), "auto-attestation chain intact");
+    }
+
+    /// A lookup that answers every chronon with one fixed record, so a stamp
+    /// can be checked against each record in turn.
+    struct SingleRecord<'a>(&'a ChrononRecord);
+    impl CalendarLookup for SingleRecord<'_> {
+        fn get(&self, _: u64, _: usize) -> Result<Vec<ChrononRecord>, NodeError> {
+            Ok(vec![self.0.clone()])
+        }
+        fn latest(&self) -> Option<u64> {
+            Some(self.0.chronon_number)
+        }
+        fn tbid(&self) -> Tbid {
+            self.0.tbid
+        }
+        fn tbn(&self) -> &str {
+            ""
+        }
+    }
+
+    fn verifies_only_under(cm: &Chronomatter, s: &StampedForetis, content: &[u8], cal: &Calendar) {
+        let k = s.foretis.chronon_number;
+        for rec in &cal.ticks {
+            let ok = crate::foretias::tick::verify(
+                cm.crypto.as_ref(),
+                &s.foretis,
+                &s.signature_bytes,
+                &s.signature_algorithm,
+                content,
+                &SingleRecord(rec),
+            )
+            .unwrap_or(false);
+            assert_eq!(ok, rec.chronon_number == k, "record {}", rec.chronon_number);
+        }
+    }
+
+    /// Human definition (2026-12-28), oscillator source: tick, tick, 5 stamps,
+    /// tick. All five stamps belong to chronon 2, verify under record 2 only,
+    /// and record 3 commits pen 2's stamp count.
+    #[test]
+    fn stamps_between_ticks_share_a_chronon() {
+        let (cm, _last, calendar) = make_chronomatter();
+        cm.daemon_tick().unwrap();
+        cm.daemon_tick().unwrap();
+        let stamps: Vec<StampedForetis> = (0..5)
+            .map(|i| cm.stamp(format!("s{i}").into_bytes(), "e".into()).unwrap())
+            .collect();
+        assert_eq!(calendar.read().ticks.len(), 2, "stamps never add records");
+        cm.daemon_tick().unwrap();
+        let cal = calendar.read();
+        assert_eq!(cal.ticks.len(), 3);
+        for (i, s) in stamps.iter().enumerate() {
+            assert_eq!(s.foretis.chronon_number, 2);
+            assert_eq!(s.foretis.signing_chronon(), 2);
+            verifies_only_under(&cm, s, format!("s{i}").as_bytes(), &cal);
+        }
+        assert_eq!(cal.ticks[1].chronon_stamp_count, 0, "record 2 opened before any stamp");
+        assert_eq!(cal.ticks[2].chronon_stamp_count, 5, "record 3 commits pen 2's count");
+        assert!(cm.integrity_check(&*cal, None, None).unwrap().iter().all(|&v| v));
+    }
+
+    /// Tick-rate exhaustion closed structurally: 1,000 stamps between two
+    /// ticks do not grow the chain.
+    #[test]
+    fn stamp_flood_does_not_grow_chain() {
+        let (cm, _last, calendar) = make_chronomatter();
+        cm.daemon_tick().unwrap();
+        for i in 0..1_000 {
+            let s = cm.stamp(format!("flood-{i}").into_bytes(), "e".into()).unwrap();
+            assert_eq!(s.foretis.chronon_number, 1);
+        }
+        assert_eq!(calendar.read().ticks.len(), 1);
+        assert_eq!(cm.current_tick(), 1);
+        cm.daemon_tick().unwrap();
+        let cal = calendar.read();
+        assert_eq!(cal.ticks.len(), 2);
+        assert_eq!(cal.ticks[1].chronon_stamp_count, 1_000);
+    }
+
+    /// Spec §8.2 item 1: a stamp before the first tick opens chronon 1
+    /// (genesis) through the tick path, then signs with pen 1; the next tick's
+    /// record commits that stamp.
+    #[test]
+    fn stamp_before_genesis_opens_chronon_one() {
+        let (cm, _last, calendar) = make_chronomatter();
+        let s = cm.stamp(b"early".to_vec(), "e".into()).unwrap();
+        assert_eq!(s.foretis.chronon_number, 1);
+        {
+            let cal = calendar.read();
+            assert_eq!(cal.ticks.len(), 1);
+            assert!(cal.ticks[0].is_genesis());
+            assert_eq!(cal.ticks[0].chronon_stamp_count, 0, "genesis opened before the stamp");
+            verifies_only_under(&cm, &s, b"early", &cal);
+        }
+        let s2 = cm.stamp(b"early-2".to_vec(), "e".into()).unwrap();
+        assert_eq!(s2.foretis.chronon_number, 1, "second stamp stays in chronon 1");
+        cm.daemon_tick().unwrap();
+        let cal = calendar.read();
+        assert_eq!(cal.ticks.len(), 2);
+        assert_eq!(cal.ticks[1].chronon_stamp_count, 2);
+        assert!(cm.integrity_check(&*cal, None, None).unwrap().iter().all(|&v| v));
+    }
+
+    /// Serialized source (`chronon_ns == 0`, `foretias-v1.md` §2.1
+    /// `serialized = True`): one chronon per stamp is kept. Record k+1 commits
+    /// pen k's count (1), as for every source.
+    #[test]
+    fn serialized_source_mints_per_stamp() {
+        let calendar = Arc::new(RwLock::new(Calendar::new(Tbid::from_raw([0u8; 96]), "")));
+        let observer = Arc::new(DummyObserver {
+            last_tick: Arc::new(AtomicU64Std::new(0)),
+            calendar: Arc::clone(&calendar),
+        });
+        let crypto: Arc<dyn crate::crypto_server::CryptoServer> =
+            Arc::from(crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519).unwrap());
+        let cm = Chronomatter::new(0, observer, crypto).unwrap();
+        calendar.write().set_tbid(cm.tbid());
+        let stamps: Vec<StampedForetis> = (0..3)
+            .map(|i| cm.stamp(format!("z{i}").into_bytes(), "e".into()).unwrap())
+            .collect();
+        let numbers: Vec<u64> = stamps.iter().map(|s| s.foretis.chronon_number).collect();
+        assert_eq!(numbers, vec![1, 2, 3]);
+        let cal = calendar.read();
+        assert_eq!(cal.ticks.len(), 3);
+        for (i, s) in stamps.iter().enumerate() {
+            verifies_only_under(&cm, s, format!("z{i}").as_bytes(), &cal);
+        }
+        let counts: Vec<u64> = cal.ticks.iter().map(|t| t.chronon_stamp_count).collect();
+        assert_eq!(counts, vec![0, 1, 1], "record k+1 commits pen k's single stamp");
+    }
+
+    /// C-4: at E(k) (pen k's forward signature on record k+1) pen k is
+    /// cryptographically disabled. After the tick the Chronomatter retains
+    /// exactly one pen, the one whose public key record k+1 carries; no
+    /// further signature by pen k can be produced.
+    #[test]
+    fn pen_is_disabled_after_its_chronon_closes() {
+        let (cm, _last, calendar) = make_chronomatter();
+        cm.daemon_tick().unwrap();
+        let _ = cm.stamp(b"in-1".to_vec(), "e".into()).unwrap();
+        cm.daemon_tick().unwrap();
+        let pk2: [u8; 32] = calendar.read().ticks[1]
+            .public_key
+            .as_slice()
+            .try_into()
+            .unwrap();
+        assert_eq!(
+            cm.retained_pen_public_keys(),
+            vec![pk2],
+            "only the open chronon's pen remains signable"
+        );
+        let after = cm.stamp(b"in-2".to_vec(), "e".into()).unwrap();
+        assert_eq!(after.foretis.chronon_number, 2, "no stamp can be signed into chronon 1");
+    }
+
+    /// Q3 default (spec §O, recommended for B1): a repeated identical
+    /// `(content_hash, echo)` request within one chronon returns the existing
+    /// stamp and is counted once; in the next chronon it is a new stamp.
+    #[test]
+    fn duplicate_request_in_one_chronon_returns_existing_stamp() {
+        let (cm, _last, calendar) = make_chronomatter();
+        cm.daemon_tick().unwrap();
+        let a = cm.stamp(b"same".to_vec(), "e".into()).unwrap();
+        let b = cm.stamp(b"same".to_vec(), "e".into()).unwrap();
+        assert_eq!(a.foretis.sig_input_bytes(), b.foretis.sig_input_bytes());
+        assert_eq!(a.signature_bytes, b.signature_bytes);
+        let c = cm.stamp(b"same".to_vec(), "other-echo".into()).unwrap();
+        assert_ne!(a.signature_bytes, c.signature_bytes, "different echo, different stamp");
+        cm.daemon_tick().unwrap();
+        assert_eq!(calendar.read().ticks[1].chronon_stamp_count, 2, "duplicate counted once");
+        let d = cm.stamp(b"same".to_vec(), "e".into()).unwrap();
+        assert_eq!(d.foretis.chronon_number, 2);
+        assert_ne!(a.signature_bytes, d.signature_bytes);
     }
 
     #[test]
@@ -893,8 +1092,9 @@ mod tests {
         }
     }
 
-    /// Stream I: the clock hook fires for daemon ticks only, after the record;
-    /// stamp-minted chronons are recorded but never reported as clock chronons.
+    /// D10 kept (spec §8.2 item 7): the clock hook fires for daemon ticks
+    /// only, after the record. Under B1 stamps no longer mint chronons, so
+    /// every recorded chronon of an oscillator family is a clock chronon.
     #[test]
     fn clock_hook_fires_only_for_daemon_ticks() {
         let log = Arc::new(HookLog::default());
@@ -907,12 +1107,12 @@ mod tests {
         )
         .unwrap();
         cm.daemon_tick().unwrap(); // 1 clock
-        let _ = cm.stamp(b"a".to_vec(), "e".into()).unwrap(); // 2 stamp
-        let _ = cm.stamp(b"b".to_vec(), "e".into()).unwrap(); // 3 stamp
-        cm.daemon_tick().unwrap(); // 4 clock
-        let _ = cm.stamp(b"c".to_vec(), "e".into()).unwrap(); // 5 stamp
-        cm.daemon_tick().unwrap(); // 6 clock
-        assert_eq!(*log.advanced.lock(), vec![1, 2, 3, 4, 5, 6]);
-        assert_eq!(*log.clock.lock(), vec![1, 4, 6]);
+        let _ = cm.stamp(b"a".to_vec(), "e".into()).unwrap(); // in chronon 1
+        let _ = cm.stamp(b"b".to_vec(), "e".into()).unwrap(); // in chronon 1
+        cm.daemon_tick().unwrap(); // 2 clock
+        let _ = cm.stamp(b"c".to_vec(), "e".into()).unwrap(); // in chronon 2
+        cm.daemon_tick().unwrap(); // 3 clock
+        assert_eq!(*log.advanced.lock(), vec![1, 2, 3]);
+        assert_eq!(*log.clock.lock(), vec![1, 2, 3]);
     }
 }

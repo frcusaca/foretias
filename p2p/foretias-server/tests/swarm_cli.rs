@@ -42,6 +42,8 @@ const PEERS: usize = 3;
 const CHRONON_NS: u64 = 2_000_000_000;
 /// Bound on waiting for a `serve` process to accept RPC connections.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Time between spawning `serve` and its first clock chronon, at most.
+const STARTUP_SLACK: Duration = Duration::from_secs(6);
 /// Bound on waiting for every peer to discover at least one other peer.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -382,46 +384,59 @@ fn attestation_count(calendar: &Path) -> u64 {
         .unwrap_or_else(|| panic!("inspect-attestations output unparseable:\n{out}"))
 }
 
-/// Chronon counts of one persisted calendar.
-#[derive(Debug, Clone, Copy)]
+/// Chronon facts of one persisted calendar.
+///
+/// Human definition (2026-12-28): "A Chronon has always been the smallest unit
+/// of time for a time being. Between clock ticks, every single event is signed
+/// to that chronon." Under B1 (CHRONON_SYNCHRONICITY_SPEC §8.2) an oscillator
+/// family's chain grows by clock ticks only; stamps are signed to the open
+/// chronon and record k+1 commits pen k's stamp count, so a record's
+/// `chronon_stamp_count` no longer tells clock records from stamp-minted ones
+/// (there are none).
+#[derive(Debug, Clone)]
 struct ChrononSplit {
-    /// Chronons produced by the clock (daemon tick): `chronon_stamp_count == 0`.
-    clock: u64,
-    /// Chronons minted by a stamp (R9): the stamp is counted in its own record.
-    stamp_minted: u64,
+    /// Records in the chain (every one a clock chronon for an oscillator family).
+    chain_len: u64,
+    /// Chronon numbers form `1..=chain_len` with no gap.
+    contiguous: bool,
+    /// Stamps committed by the chain (sum of `chronon_stamp_count`).
+    stamps_committed: u64,
+    /// Largest committed count of one chronon.
+    max_stamps_per_chronon: u64,
     /// External attestations recorded on this calendar's records.
     attestations: u64,
+    /// Echoes of the remote stamps recorded as external attestations.
+    attestation_echoes: Vec<String>,
 }
 
-/// Split a persisted calendar's records into clock vs stamp-minted chronons.
-///
-/// Chronomatter serializes production: a stamp increments the stamp counter
-/// and swaps it into the record it mints, so a daemon-tick record always
-/// carries `chronon_stamp_count == 0`.
+/// Read a persisted calendar's chronon facts.
 fn chronon_split(calendar: &Path) -> ChrononSplit {
     let bytes = std::fs::read(calendar).expect("read persisted calendar");
     let json: serde_json::Value = serde_json::from_slice(&bytes).expect("calendar is JSON");
     let ticks = json["ticks"]
         .as_array()
         .expect("calendar has a ticks array");
-    let mut split = ChrononSplit {
-        clock: 0,
-        stamp_minted: 0,
-        attestations: 0,
-    };
-    for t in ticks {
-        if t["chronon_stamp_count"]
-            .as_u64()
-            .expect("chronon_stamp_count")
-            == 0
-        {
-            split.clock += 1;
-        } else {
-            split.stamp_minted += 1;
-        }
-        split.attestations += t["external_attestations"].as_array().map_or(0, |a| a.len()) as u64;
+    let numbers: Vec<u64> = ticks
+        .iter()
+        .map(|t| t["tick_number"].as_u64().expect("tick_number"))
+        .collect();
+    let counts: Vec<u64> = ticks
+        .iter()
+        .map(|t| t["chronon_stamp_count"].as_u64().expect("chronon_stamp_count"))
+        .collect();
+    let attestation_echoes: Vec<String> = ticks
+        .iter()
+        .flat_map(|t| t["external_attestations"].as_array().cloned().unwrap_or_default())
+        .map(|a| a["foretis"]["echo"].as_str().unwrap_or_default().to_string())
+        .collect();
+    ChrononSplit {
+        chain_len: numbers.len() as u64,
+        contiguous: numbers.iter().copied().eq(1..=numbers.len() as u64),
+        stamps_committed: counts.iter().sum(),
+        max_stamps_per_chronon: counts.iter().copied().max().unwrap_or(0),
+        attestations: attestation_echoes.len() as u64,
+        attestation_echoes,
     }
-    split
 }
 
 // ── Small utilities ──────────────────────────────────────────────────────────
@@ -622,6 +637,7 @@ fn swarm_stamp_on_a_verifies_on_b_and_c() {
 #[ignore = "swarm: multi-process ~60s"]
 fn swarm_calendars_record_external_attestations() {
     const CHRONONS: u64 = 10;
+    const BURST: u64 = 30;
     let mut swarm = Swarm::start("attest", 2, PEERS);
     let found = swarm.wait_discovery(DISCOVERY_TIMEOUT);
     assert!(
@@ -629,6 +645,13 @@ fn swarm_calendars_record_external_attestations() {
         "discovery prerequisite failed: {found:?}\n{}",
         swarm.describe()
     );
+    // A stamp burst on peer 0: under B1 it must not grow the chain.
+    let burst_dir = run_dir("attest_burst");
+    std::fs::create_dir_all(&burst_dir).expect("burst dir");
+    let rpc0 = swarm.peers[0].rpc_addr();
+    for i in 0..BURST {
+        stamp(&rpc0, &format!("burst-{i}"), &burst_dir.join(format!("s{i}.json")));
+    }
     std::thread::sleep(Duration::from_nanos(CHRONON_NS * CHRONONS));
     // Shutdown persists each calendar (R6) so inspect-attestations can read it.
     let mut lifetimes = Vec::with_capacity(swarm.peers.len());
@@ -637,7 +660,6 @@ fn swarm_calendars_record_external_attestations() {
         assert!(st.is_some(), "peer {} did not exit on SIGTERM", p.idx);
         lifetimes.push(p.spawned.elapsed());
     }
-    let (mut clock_total, mut minted_total) = (0u64, 0u64);
     for (p, lifetime) in swarm.peers.iter().zip(&lifetimes) {
         let cal = p
             .calendar_json()
@@ -648,43 +670,56 @@ fn swarm_calendars_record_external_attestations() {
             "peer {} calendar must hold ≥1 external attestation after {CHRONONS} chronons, got {n}",
             p.idx
         );
-        // Stream I: chain growth is bounded by the clock plus the stamps
-        // actually requested — no feedback amplification.
         let split = chronon_split(&cal);
-        let clock_budget = lifetime.as_nanos() / u128::from(CHRONON_NS) + 2;
+        // B1: chain length = clock chronons elapsed (± 1), whatever the stamp
+        // volume (attestation stamps, peers' stamp requests, the burst).
+        let elapsed_chronons = (lifetime.as_nanos() / u128::from(CHRONON_NS)) as u64;
+        let startup_chronons = STARTUP_SLACK.as_nanos() as u64 / CHRONON_NS;
         eprintln!(
-            "peer {}: lifetime {:.1}s clock={} stamp_minted={} attestations={}",
+            "peer {}: lifetime {:.1}s elapsed_chronons={elapsed_chronons} chain={} \
+             stamps_committed={} max_stamps_per_chronon={} attestations={}",
             p.idx,
             lifetime.as_secs_f64(),
-            split.clock,
-            split.stamp_minted,
+            split.chain_len,
+            split.stamps_committed,
+            split.max_stamps_per_chronon,
             split.attestations
         );
+        assert!(split.contiguous, "peer {}: chronon numbers have gaps", p.idx);
         assert!(
-            u128::from(split.clock) <= clock_budget,
-            "peer {}: {} clock chronons in {lifetime:?} exceeds {clock_budget}",
+            split.chain_len <= elapsed_chronons + 1,
+            "peer {}: chain {} exceeds clock chronons {elapsed_chronons} + 1: stamps mint chronons",
             p.idx,
-            split.clock
+            split.chain_len
+        );
+        assert!(
+            split.chain_len + 1 + startup_chronons >= elapsed_chronons,
+            "peer {}: chain {} far below clock chronons {elapsed_chronons}",
+            p.idx,
+            split.chain_len
         );
         // At most one scheduled attestation (and so one recorded remote
         // stamp) per clock chronon with --mutually-attest-every-chronons 1.
         assert!(
-            split.attestations <= split.clock + 1,
+            split.attestations <= split.chain_len + 1,
             "peer {}: {split:?} records more attestations than clock chronons",
             p.idx
         );
-        clock_total += split.clock;
-        minted_total += split.stamp_minted;
+        let unique: BTreeSet<&String> = split.attestation_echoes.iter().collect();
+        assert_eq!(
+            unique.len(),
+            split.attestation_echoes.len(),
+            "peer {}: attestation echoes must be unique per attempt",
+            p.idx
+        );
+        if p.idx == 0 {
+            assert!(
+                split.stamps_committed >= BURST,
+                "peer 0: {} stamps committed, burst alone was {BURST}",
+                split.stamps_committed
+            );
+        }
     }
-    // Every attestation run costs one local stamp on the initiator and one
-    // requested stamp on the target, and each peer schedules at most one run
-    // per clock chronon; this test stamps nothing itself.
-    let peers = swarm.peers.len() as u64;
-    assert!(
-        minted_total <= 2 * clock_total + peers,
-        "stamp-minted chronons {minted_total} exceed 2 x clock chronons {clock_total} (+{peers}): \
-         attestation stamps are amplifying"
-    );
 }
 
 // ── Stage (d): peer loss and shutdown persistence ────────────────────────────

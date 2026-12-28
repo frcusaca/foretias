@@ -1262,3 +1262,64 @@ mod tests {
         assert!(result.is_err(), "enqueue must surface the closed channel");
     }
 }
+
+#[cfg(test)]
+mod b1_attestation_tests {
+    use super::*;
+    use foretias_core::chronomatter::Chronomatter;
+    use foretias_core::foretias::callbacks::TickObserver;
+    use foretias_core::foretias::types::TickNumber;
+    use foretias_core::foretias::Calendar as CoreCalendar;
+
+    struct Append(Arc<parking_lot::RwLock<CoreCalendar>>);
+    impl TickObserver for Append {
+        fn on_tick_advance(&self, _: TickNumber, _: &[u8], record: &ChrononRecord) {
+            self.0.write().append(record.clone()).expect("append");
+        }
+    }
+
+    /// Spec §8.2 item 6: evidence goes on the exact local chronon of the
+    /// local stamp. A stamp's chronon always has a record under B1, so there
+    /// is no fallback to an earlier chronon (the D3 heuristic is retired).
+    #[test]
+    fn attestation_evidence_lands_on_the_exact_local_chronon() {
+        let cal = Arc::new(parking_lot::RwLock::new(CoreCalendar::new(
+            Tbid::from_raw([0u8; 96]),
+            "",
+        )));
+        let crypto: Arc<dyn foretias_core::crypto_server::CryptoServer> = Arc::from(
+            foretias_core::crypto_server::new_software(
+                foretias_core::crypto_server::ForetiasCurve::Ed25519,
+            )
+            .expect("crypto"),
+        );
+        let cm = Chronomatter::new(1_000_000_000, Arc::new(Append(Arc::clone(&cal))), crypto)
+            .expect("chronomatter");
+        cm.daemon_tick().expect("tick 1");
+        cm.daemon_tick().expect("tick 2");
+        let stamped = cm.stamp(b"attest".to_vec(), "e".into()).expect("stamp");
+        cm.daemon_tick().expect("tick 3");
+        let k = *stamped.foretis().chronon_number();
+        assert_eq!(k, 2);
+        assert_eq!(attestation_local_chronon(&cal.read(), k).expect("exact"), 2);
+        assert!(
+            attestation_local_chronon(&cal.read(), 5).is_err(),
+            "no record for the stamp's chronon: refuse, never fall back to an earlier one"
+        );
+    }
+
+    /// Spec §8.2 item 6: `attest-{chronon}` is no longer unique once many
+    /// attestations share a chronon; the echo names the target and a counter.
+    #[test]
+    fn attestation_echo_is_unique_per_attempt_and_names_the_target() {
+        let t1 = "ab".repeat(96);
+        let t2 = "cd".repeat(96);
+        let a = attestation_echo("attest", &t1, 1);
+        let b = attestation_echo("attest", &t1, 2);
+        let c = attestation_echo("attest", &t2, 1);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+        assert!(a.starts_with("attest-abababababababab-"), "{a}");
+        assert!(attestation_echo("epoch-attest", &t1, 1).starts_with("epoch-attest-abab"));
+    }
+}

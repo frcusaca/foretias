@@ -1,4 +1,10 @@
-//! Concurrent stamp stress test — verifies that `fetch_add` eliminates tick counter conflicts.
+//! Concurrent stamp stress test.
+//!
+//! Human definition (2026-12-28): "A Chronon has always been the smallest unit
+//! of time for a time being. Between clock ticks, every single event is signed
+//! to that chronon." N concurrent stamps between two clock ticks therefore all
+//! share one chronon, their count is committed by the next record, and the
+//! chain grows by clock ticks only (CHRONON_SYNCHRONICITY_SPEC §8.3 item 5).
 
 use foretias_core::chronomatter::Chronomatter;
 use foretias_core::crypto_server::{self, ForetiasCurve};
@@ -27,7 +33,7 @@ impl TickObserver for StressObserver {
 }
 
 #[tokio::test]
-async fn concurrent_stamps_no_conflicts() {
+async fn concurrent_stamps_between_two_ticks_share_one_chronon() {
     let last_tick = Arc::new(AtomicU64::new(0));
     let calendar = Arc::new(RwLock::new(Calendar::new(Tbid::from_raw([0u8; 96]), "")));
     let observer = Arc::new(StressObserver {
@@ -41,45 +47,39 @@ async fn concurrent_stamps_no_conflicts() {
     calendar.write().set_tbid(cm.tbid());
     calendar.write().set_tbn(cm.tbn());
 
+    cm.daemon_tick().expect("tick 1");
+
     let tasks = 16u64;
     let stamps_per_task = 100u64;
 
     let mut handles = Vec::new();
-
-    for _ in 0..tasks {
+    for t in 0..tasks {
         let cm = Arc::clone(&cm);
         handles.push(tokio::spawn(async move {
-            let mut results = Vec::new();
-            for i in 0..stamps_per_task {
-                let r = cm.stamp(format!("msg-{}", i).into_bytes(), "stress".to_string());
-                results.push(r);
-            }
-            results
+            (0..stamps_per_task)
+                .map(|i| cm.stamp(format!("msg-{t}-{i}").into_bytes(), "stress".to_string()))
+                .collect::<Vec<_>>()
         }));
     }
 
-    let mut all_results = Vec::new();
+    let mut chronons = Vec::new();
     for handle in handles {
-        all_results.push(handle.await.unwrap());
-    }
-
-    let mut errors = Vec::new();
-    for task_results in &all_results {
-        for r in task_results {
-            if let Err(e) = r {
-                errors.push(e.to_string());
-            }
+        for r in handle.await.expect("task") {
+            chronons.push(*r.expect("stamp succeeds").foretis().chronon_number());
         }
     }
 
-    for err in &errors {
-        assert!(
-            !err.contains("tick counter conflict"),
-            "Should never get tick counter conflict with fetch_add: {}",
-            err
-        );
-    }
-
     let total_stamps = tasks * stamps_per_task;
-    assert_eq!(cm.current_tick(), total_stamps);
+    assert_eq!(chronons.len() as u64, total_stamps);
+    assert!(chronons.iter().all(|&c| c == 1), "every stamp is in chronon 1");
+    assert_eq!(cm.current_tick(), 1, "stamps never advance the chronon");
+
+    cm.daemon_tick().expect("tick 2");
+    let cal = calendar.read();
+    assert_eq!(cal.ticks().len(), 2, "chain length = clock ticks");
+    assert_eq!(
+        *cal.ticks()[1].chronon_stamp_count(),
+        total_stamps,
+        "record 2 commits every stamp pen 1 signed"
+    );
 }
