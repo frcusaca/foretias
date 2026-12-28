@@ -692,7 +692,536 @@ written as `#[ignore = "chronon (B): lands with CNSA v2"]` so they are ready (Q1
 
 ---
 
-<!-- Part II (§9–§18) follows in the next commit. -->
+# PART II — ATTESTATION PROGRESSION
+
+## 9. Common Framework
+
+### 9.1 Levels at a glance
+
+| Level | Name | Parties | What the evidence proves (in §7 notation) | Builds on |
+|---|---|---|---|---|
+| **L0** | Single-direction attestation | A witnesses B | `S_B(k) ≺ E_A(j)`: B's chain had reached chronon k before A's chronon j ended | stamp |
+| **L1** | Mutual attestation | A ⇄ B | a sandwich: `S_B(k) ≺ E_A(j)` and `S_A(j) ≺ E_B(m)` (A's chronon j lies between B's k and m) | L0 twice, linked |
+| **L2** | Pairwise synchronicity | A, B in one round | A's chronon j and B's chronon k **overlap**: one event (the round manifest) lies inside both | L1 + round manifest + shared secret |
+| **L3** | n-way mutual attestation | n families in one round | every pair has an L1-quality sandwich from one round, with O(n) messages and stamps | L1, aggregated |
+| **L4** | n-way synchronicity | n families in one round | every participant in the successful subset S has a chronon that contains the round manifest: all |S| chronons overlap | L2, aggregated + L3 coordination |
+
+### 9.2 Evidence and where it is stored
+
+- **Stamp evidence** is a stamp (v1: pen-signed foretis; v2: receipt = leaf + inclusion path + close) plus the
+  opening evidence it refers to. Every item enters a Calendar only as `CleanAuthenticated<R>` through
+  Communerdette's Take 3 gate (AGENTS.md "Communerdette" invariant 4).
+- **Outbound** evidence (what we witnessed about others) and **inbound** evidence (what others witnessed about us)
+  are kept apart, following `COMBINED_GROUP6_MUTUAL_ATTESTATION_SPEC.md` ("outbound attestation store" vs
+  `external_attestations`).
+- **Round records** (L2–L4) are stored by every participant: the manifest, its own receipt, the receipts it
+  collected, and the outcome (§12.4, §15.4). In v2 they are committed via `attestations_digest`.
+- Each evidence item records the descriptor hashes in force on both sides (X-2).
+
+### 9.3 Mapping to the Grade of Service ladder (`FORETIAS_USE_CASES_SPEC.md` §3)
+
+Synchronicity is not a new grade of authenticity; it is a **tightness** property of the GoS-2 time bound. This
+spec proposes two new GoS-2 parameters (Q9):
+
+| Parameter | Meaning |
+|---|---|
+| `bound` | `one-sided` (L0 only), `two-sided` (L1+) |
+| `sync` | `[n_s, w]`: the stamp's chronon is in an L2/L4 round with n_s − 1 other independent families; `w` = the round's overlap guarantee, i.e. min chronon length among participants, in the reader's chosen unit |
+
+| Level | GoS contribution | Report example |
+|---|---|---|
+| L0 | GoS-2 witness with a one-sided bound (upper bound in the witness's time) | `GoS-2[k=1, Δ=3c, bound=one-sided]` |
+| L1 | GoS-2 witness, two-sided | `GoS-2[k=1, bound=two-sided]` |
+| L2 | GoS-2 with `sync` | `GoS-2[k=1, sync=[2, 60 s]]` |
+| L3 | GoS-2 with k = (successful participants − 1) from one round | `GoS-2[k=7, bound=two-sided]` |
+| L4 | GoS-2 with k and `sync` from one round | `GoS-2[k=7, sync=[8, 1 s]]` |
+
+Grades are computed by the verifier from the evidence it checked (GoS principle 1). A round's *intended* n never
+appears in a grade; only the subset with evidence does (§14.6). A large L3/L4 round whose manifest is endorsed by
+a threshold committee is also GoS-4 material (§18.6).
+
+### 9.4 Dependency on the v2 format
+
+L0 and L1 work in the v1 format (B1) with their present caveat (retained-pen backdating, G7). L2–L4 claim that a
+stamp lies inside a specific chronon *and could not have been added later*; in v1 a pen that was not disabled
+could sign the round value into chronon j after the fact. The claim is therefore sound only with the committed
+stamp set of v2 (close signature over the Merkle root). **L2–L4 are specified now and implemented after CNSA
+Phase 4.** Prototypes on v1 are allowed in tests only, labelled "honest-software grade" (Q10).
+
+---
+
+## 10. L0 — Single-Direction Attestation
+
+**Definition.** Family A stamps, in its chronon j, a value that contains `open(B, k)` (or any later B artifact).
+A did not need B's cooperation beyond publishing its chain.
+
+**Proves.** `S_B(k) ≺ E_A(j)`: "B's chain had reached chronon k before A's chronon j ended" (an upper bound on
+B's chronon k in A's time). With A's descriptor and A's own witnesses, that becomes a bound in physical time.
+
+**Does not prove.** Anything about when B's chronon k ended, or that A stamped promptly (A may have stamped an old
+B record; the bound is still true, only loose). It does not prove B is honest; it proves B's chain existed.
+
+**Messages.** `get_latest_chronon` / `wtdyh` (A→B, through `CommunerdetteLine`, or from a mirror); optionally
+`witness_attestation` (A→B, GNF push).
+
+**Recorded.** A: outbound store `{target: B, their_chronon: k, open_digest, our_chronon: j, our_stamp}`. B (if
+pushed): `external_attestations` on chronon k: A's stamp evidence (gated).
+
+**Verification.**
+1. A's stamp evidence verifies at GoS-1 in A's chain (receipt/foretis anchored).
+2. The stamped content parses as a canonical attestation payload containing `open(B, k)`'s digest.
+3. `open(B, k)` verifies at GoS-1 in B's chain.
+4. Emit constraint `S_B(k) ≺ E_A(j)`.
+
+**Failure modes.** B unreachable (A can use a mirror); stale record (loose bound, not wrong); A's stamp not final
+yet (report pending); B's record fails the gate (no evidence, probity input).
+
+## 11. L1 — Mutual Attestation (existing; summary)
+
+**Definition.** Group 4 §5 / Group 6 FB and GNF, as built by Local Swarm Enablement: A fetches `open(B, k)`,
+stamps it in chronon j, sends the stamp to B, B stamps it in chronon m and returns the stamp; each side records
+the other's gated stamp. FB is the bilateral epoch-boundary cadence; GNF the random one-way-per-exchange cadence
+(`COMBINED_GROUP6_MUTUAL_ATTESTATION_SPEC.md`). This spec does not redesign them.
+
+**Proves.** The sandwich `S_B(k) ≺ stamp_A(j) ≺ E_B(m)`, so A's chronon j is bounded on both sides in B's chronons,
+and, if B also initiates, B's chronons in A's. It does not prove overlap of any particular pair of chronons.
+
+**Changes from this spec.**
+- B1: no chronon is minted by attestation; evidence is placed on the exact chronon (§8.2 item 6).
+- Evidence entries record both descriptor hashes (X-2) and feed `chronon_map` (§7.7 X-4).
+- The nested structure is made explicit: the payload A sends B carries `open(B, k)` digest and A's stamp, so a
+  third party can rebuild the sandwich from B's evidence alone.
+
+**Failure modes.** As implemented (timeouts 15 s, in-flight cap, skipped-busy counters,
+`calendar/attestation.rs`); D4 (Calendar signature not transmitted) remains open in Group 4.
+
+---
+
+## 12. L2 — Pairwise Synchronicity
+
+### 12.1 Definition
+
+Two families A and B run a **synchronicity round**. Each stamps, during its own current chronon (A: j, B: k), the
+round's **manifest digest** and a **round tag** derived from a secret only the two of them hold. The round
+succeeds when both stamps land in the chronons whose opening evidence is in the manifest.
+
+### 12.2 Why it proves overlap (the core argument)
+
+Let M be the round manifest created by B (the responder) during its chronon k, containing `open(A, j)` and
+`open(B, k)`. A stamps `H(M)` in chronon j; B stamps `H(M)` in chronon k.
+
+- M contains `open(A, j)`, so `S_A(j) ≺ M`. M contains `open(B, k)`, so `S_B(k) ≺ M`.
+- A stamped `H(M)` in chronon j, so `M ≺ E_A(j)`. B stamped `H(M)` in chronon k, so `M ≺ E_B(k)`.
+- Therefore the creation of M is an event that is after the opening and before the closing of **both** chronons:
+  chronon j of A and chronon k of B overlap, and M lies in the overlap.
+
+This argument uses only causality: no clock, no linearity, no simultaneity convention. It holds for distant and
+moving families (causal order is frame-independent). Neither party can fake it alone: `open(X, ·)` cannot be
+produced before X produces it, and a stamp in chronon j cannot be produced after `E_A(j)` (v2, §9.4).
+
+### 12.3 What the shared secret adds (and what it does not)
+
+The overlap of §12.2 needs no secret: cross-stamping one manifest that contains both chain heads is enough. The
+shared secret is still worth its cost, for four reasons, and the spec is explicit about each:
+
+1. **Live, consenting participation.** A manifest can be built from records fetched from mirrors, without the
+   other family taking part. The round tag can only be computed by a party that completed the ML-KEM exchange with
+   both nonces in this round, so a valid tag in each calendar proves both families were *live and consenting* in
+   this round. This is what "they arranged to both stamp" means.
+2. **Exclusive and unambiguous pairing.** Until the secret is revealed, nobody else can produce a stamp that
+   claims membership in the round. A third family that stamps a valid tag before reveal proves a leak or collusion
+   (evidence). After reveal, membership is checkable by anyone.
+3. **Unlinkability until reveal.** Leaves carry only a MAC tag and `H(M)`; observers of either chain cannot tell
+   which family the other side was until the outcome is published. Families may keep relationships private for a
+   while (Q11: reveal delay).
+4. **Contributory freshness.** The round secret mixes randomness from both families (KEM randomness from A, nonce
+   from B, nonce from A). Neither can steer or precompute the round value; with a public value chosen by one side,
+   that side could pre-stamp it.
+
+What it does **not** add: tighter time bounds (those come from chronon lengths and signal delay, §12.6), or
+protection against collusion between A and B (two colluding families can run a genuine round whenever they like;
+the round only proves what happened).
+
+### 12.4 Protocol
+
+Roles: initiator A (its Calendar), responder B (its Calendar). Transport: `CommunerdetteLine` (one TBID per line).
+All messages are signed by the sender's Calendar TBID (v2: ML-DSA-87, label `foretias/v2/sync-*`), carry
+`round_id` (32 random bytes chosen by A) and both fingerprints, and are bounded (size caps, strict parse).
+
+```
+1. SYNC_PROPOSE  A → B  { round_id, A, B, open(A, j) digest + chronon j, nonce_A (32 B),
+                          ct = ML-KEM-1024.Encaps(ek_B) , deadline_A (in A chronons: "j only") ,
+                          A.descriptor_hash }
+   B: verify signature, open(A, j) at GoS-1 (fetch/walk as needed), ek_B is B's published key
+      (FamilyRecord v2), j is A's latest chronon as far as B can tell.
+   B: ss = ML-KEM-1024.Decaps(dk_B, ct); choose nonce_B;
+      s  = HKDF-SHA-384(ikm = ss, salt = nonce_A ‖ nonce_B, info = "foretias/sync/v1" ‖ round_id ‖ A ‖ B)
+      c  = SHA-384("foretias/sync/commit" ‖ s)                       // commitment, revealed later
+2. B builds M = { round_id, A, B, open(A, j) digest, j, open(B, k) digest, k, nonce_A, nonce_B, H(ct), c,
+                  A.descriptor_hash, B.descriptor_hash }   signed by B's Calendar.
+   B stamps, in its current chronon k (which must be the k named in M):
+      leaf_B = { "sync", H(M), tag_B = HMAC-SHA-384(s, "B" ‖ H(M)) }
+   B → A  SYNC_ACCEPT { M, sig_M, ack_B (leaf index promise, v2 acknowledgement) }
+3. A: verify M (signature, its own open(A, j) and j, open(B, k) at GoS-1, nonce_A, H(ct), c consistent),
+      derive s, check c. If A's chronon j is still open:
+      stamp leaf_A = { "sync", H(M), tag_A = HMAC-SHA-384(s, "A" ‖ H(M)) } in chronon j.
+      Else (j already closed): the round MISSES for A (§12.5); A MAY still stamp in its current chronon,
+      which yields L1-quality evidence only.
+   A → B  SYNC_CONFIRM { round_id, ack_A or MISS }
+4. After each side's chronon closes: exchange receipts.
+   A → B, B → A  SYNC_RECEIPT { round_id, receipt of leaf (v2: leaf + path + close of j / k) }
+   Each side verifies the other's receipt (GoS-1), that the leaf contains H(M) and a tag valid under s.
+5. Outcome and reveal (after both receipts verified, or at the deadline):
+   SYNC_OUTCOME { round_id, M, receipts present, result ∈ {SYNC, MISS_A, MISS_B, ABANDONED}, s (revealed) }
+   signed by the side that publishes it; each side stores M, both receipts, the outcome, and s.
+   Revealing s exposes nothing else: s is derived per round from a fresh KEM ciphertext (no long-term pair
+   secret exists or is reused). Reveal MAY be delayed by policy (Q11); third-party verifiability starts at reveal.
+```
+
+Primitive choices follow CNSA 2.0 as adopted by `CNSA2_PQC_MIGRATION_SPEC.md` §5: ML-KEM-1024 for the per-round
+secret, HKDF-SHA-384 for derivation, HMAC-SHA-384 for tags, SHA-384 for commitments and digests. KMAC is not used
+(not in that Major's suite). A store-and-forward deployment (§17.1) works unchanged because the KEM uses B's
+published encapsulation key, not a live TLS session. Where both sides already share a PQ TLS session (CNSA §16),
+an implementation MAY replace the KEM step with the TLS exporter (`label "foretias sync"`, context `round_id ‖
+nonce_A ‖ nonce_B`); the rest is unchanged (Q12).
+
+### 12.5 Data recorded and verification
+
+**Each calendar keeps** (both sides, identical except own/peer labels): M and its signature; its own receipt; the
+peer's receipt; the outcome; s after reveal; both descriptor hashes.
+
+**Third-party verification of a SYNC outcome:**
+1. Verify M's signature by B's Calendar, and that B's Calendar is responsible for B's chronomatter (FamilyRecord).
+2. Verify `open(A, j)` and `open(B, k)` at GoS-1 and that their chronon numbers equal j and k in M.
+3. Verify A's receipt: leaf in chronon j of A, final, GoS-1; leaf contains `H(M)`. Same for B in chronon k.
+4. After reveal: `SHA-384("foretias/sync/commit" ‖ s) == c`; both tags verify under s.
+5. Conclude: chronon j of A and chronon k of B overlap (§12.2); both families took part live (tags).
+
+Before reveal, steps 1–3 already prove overlap; step 4 adds participation and pairing.
+
+**Failure modes.**
+
+| Failure | Outcome | Evidence kept |
+|---|---|---|
+| A's chronon j closes before SYNC_ACCEPT arrives | `MISS_A` | B's stamp of M (L0: A's chronon j began before M ≺ E_B(k)); A's later stamp if any (L1) |
+| B's chronon closes between building M and stamping | B must rebuild M with its new k before stamping (M names k; a stamp in a different chronon does not count) | none extra |
+| Message loss / timeout (deadline: A's chronon j; B's: k + 1) | `ABANDONED` or `MISS_*` | whatever landed |
+| One side never reveals | overlap still provable (steps 1–3); participation proved only to the two parties | outcome without s |
+| A or B sends an invalid receipt | `MISS_*` for that side; probity observation | invalid item logged, not stored as evidence |
+| Replay of an old M | fails: M names chronons j, k; a stamp in any other chronon does not satisfy step 3 | — |
+
+### 12.6 How tight is "roughly synchronized"?
+
+- The guarantee is **overlap** of chronon j and chronon k. Translated to the families' own clocks, the starts of
+  j and k differ by less than max(len_A(j), len_B(k)), and the same holds for the ends.
+- **Feasibility needs signal delay below chronon length.** Let d be the one-way delay. B's chronon k must still be
+  open when B stamps (immediate) and A's chronon j must still be open when SYNC_ACCEPT arrives: from `S_A(j)` A
+  needs PROPOSE out, B's processing, ACCEPT back, so roughly `2d + processing < len_A(j)`. With d = 100 ms
+  (intercontinental), 60 s chronons succeed almost always and 1 s chronons usually; with d = 1.28 s (Earth–Moon)
+  chronons must exceed about 3 s; with d = 3–22 min (Earth–Mars) single chronons of 60 s cannot overlap provably,
+  and windowed synchronicity is used (§17.1).
+- **Physical floor.** No protocol can prove a tighter coincidence than the delay uncertainty allows (Lundelius and
+  Lynch [R7]); Roughtime-style chaining [R2] and TrueTime-style intervals [R6] face the same floor. Foretias
+  states the bound in chronons and lets readers convert with descriptors, rather than claiming a time error
+  number it cannot prove.
+- Rounds may target a chronon chosen to be "the next one": A schedules PROPOSE right after `S_A(j)` so the full
+  chronon is available, which maximises success at a given d.
+
+### 12.7 Replay and precomputation resistance
+
+`round_id` random; both fingerprints, both chronon numbers and both opening digests inside M; contributory nonces
+and KEM randomness inside s; tags bind role and `H(M)`; leaves in v2 are under a close signature that cannot be
+produced after `E`. An attacker who records a round cannot reuse it for different chronons, and neither party can
+prepare a round value in advance.
+
+---
+
+## 13. L3 — n-Way Mutual Attestation
+
+### 13.1 Definition
+
+A **round** among participants P = {1..n}. Each participant i contributes its chain head `open(i, j_i)`; a
+coordinator publishes a manifest M containing all heads; every participant stamps `H(M)` (one leaf) in its current
+chronon c_i; in the next round, the manifest contains every receipt of the previous round. A recurring sequence of
+rounds gives every pair an L1-quality sandwich, with one leaf per participant per round instead of n − 1.
+
+### 13.2 What it proves
+
+For each participant i whose leaf with `H(M_r)` verifies in chronon c_i:
+- lower side: `S_x(j_x) ≺ M_r ≺ E_i(c_i)` for every x whose head is in M_r: i's chronon c_i ended after every
+  listed chronon began;
+- upper side (from round r+1): `E_i(c_i) ≺ M_{r+1} ≺ E_y(c'_y)` for every y that stamped `M_{r+1}` (which contains
+  i's receipt): i's chronon c_i ended before every y's chronon c'_y ended.
+
+So i's chronon c_i is sandwiched by every other successful participant, from two manifests. It does not prove
+overlap (L3 does not require c_i = j_i); that is L4.
+
+### 13.3 Messages (star, coordinator C; detailed coordination in §14)
+
+```
+INVITE    C → P   { round_id, participant list, deadlines (in C chronons + claimed wall hint), prev outcome ref }
+JOIN      i → C   { round_id, open(i, j_i) digest + j_i, receipts of i's leaf in round r−1, descriptor_hash } signed by i
+MANIFEST  C → P   M_r = { round_id, joined set with heads and prior receipts' digests, prev M digest } signed by C
+STAMP     each i stamps H(M_r) in its current chronon; ACK i → C (promise), later RECEIPT i → C
+OUTCOME   C → P   { round_id, M_r digest, receipts received, per-participant status } signed by C (cache; §14.6)
+```
+
+### 13.4 Recorded
+
+Each participant: M_r, its own receipt, the outcome, and the subset of other receipts it needs for its own
+upper bounds (receipts of round r+1 that include its own). Coordinators additionally keep all receipts of their
+rounds until the next round's outcome. In v2 all of it is committed via `attestations_digest`.
+
+---
+
+## 14. Coordination Under Network Failure (L3 and L4)
+
+### 14.1 What actually needs agreement
+
+Atomic commitment protocols exist so that a set of parties either all apply a change or none does. Attestation
+evidence is different in three ways that decide the design:
+
+1. **Each stamp is independently true.** A leaf in chronon c_i containing `H(M)` proves its constraints whether or
+   not anyone else stamped. Nothing must be rolled back when a participant fails.
+2. **Evidence is monotone.** More evidence only adds constraints; it never invalidates earlier evidence.
+3. **The only shared object is M**, and M is a signed document of one author. Participants do not need to agree on
+   M beforehand; each stamps the M it received. If two Ms exist for one round (coordinator equivocation), each M
+   still yields true constraints for the participants who stamped it (§14.5).
+
+So **safety comes from evidence, not from agreement**. Coordination only affects *liveness* (how many participants
+succeed) and *cost*.
+
+### 14.2 Options compared
+
+| Approach | Fault model | Blocking | Messages (n parties) | Latency | Fit |
+|---|---|---|---|---|---|
+| **2PC** | crash; F = 0 coordinators | blocks if the coordinator fails after prepare [R1] | ≈ 4n | 2 round trips + forced writes | Gives all-or-nothing, which this problem does not need; coordinator failure stalls the round for no safety gain. |
+| **3PC** | crash, no partitions | non-blocking for crashes, still blocking under partitions [R1, NSF summary] | ≈ 6n | 3 round trips | More rounds, still wrong under partition, still all-or-nothing. |
+| **Paxos Commit / Raft-style commit** | crash; 2F+1 coordinators, F faults | non-blocking with a majority [R1] | more than 2PC (acceptor fan-out) | as 2PC in the fault-free case | Tolerates coordinator failure, but adds machinery to agree on a value we do not need to agree on; not Byzantine. |
+| **BFT agreement (PBFT-class)** | Byzantine, n ≥ 3f+1 | non-blocking under partial synchrony | O(n²) | 3+ round trips | Pays quadratic cost for agreement that evidence already makes unnecessary. |
+| **Gossip / threshold aggregation** | crash + Byzantine (with signatures) | non-blocking | O(n log n) | log n hops | Good for large n; aggregation trees fit as a scaling variant of the chosen design (§14.7). |
+| **Best-effort with explicit partial outcome (recommended)** | crash, partition, Byzantine (safety from evidence) | never blocks: every phase has a timeout in local chronons | ≈ 4n + n (outcome) | 2 round trips within one chronon | Matches the problem: independent, monotone evidence; partial success is still true and is reported as such. |
+
+### 14.3 Recommendation
+
+**Best-effort rounds with explicit partial outcomes, coordinator-driven, coordinator rotating per round, with
+optional aggregation trees for large n.** No atomic commit, no consensus on M. Every participant's success or
+failure is recorded and graded individually.
+
+### 14.4 Timeouts, coordinator failure, rotation
+
+- **Timeouts are in local chronons** (family-wide chronon concept, §5.1), plus a wall-clock hint for logs. Defaults
+  (Q13): JOIN within the invitee's current chronon; MANIFEST must arrive while the participant's declared chronon
+  j_i is open (L4) or within 2 chronons (L3); RECEIPT within 2 chronons after the participant's chronon closes;
+  OUTCOME within 4 chronons of the coordinator.
+- **Coordinator failure** before MANIFEST: participants abandon the round (nothing stamped, nothing lost). After
+  MANIFEST: participants already stamped; their evidence stands; they publish their own receipts to each other
+  (or to the next coordinator), so the OUTCOME is recoverable by anyone. The outcome is a cache (M-1-style), so a
+  missing outcome loses nothing but convenience.
+- **Rotation.** Coordinator of round r for a group G = the participant whose
+  `SHA-384("foretias/round-coord" ‖ group_id ‖ r ‖ fingerprint)` is smallest among live members. Any member can
+  compute it; a failed coordinator is skipped in round r+1 by the same rule. No election protocol is needed.
+- **Group membership** comes from the existing peer pool, FB relationships, or configuration; a round's participant
+  list is in INVITE and M. Membership changes take effect at the next round.
+
+### 14.5 Partitions, Byzantine participants, equivocation
+
+- **Partitions.** Each side of a partition may run rounds among its reachable members (its own rotation result).
+  Both produce true, smaller results. After healing, ordinary rounds (or L1 between the sides) relate them.
+- **Withholding participant.** Excluded from that round's success set; others unaffected.
+- **False head.** A JOIN whose `open(i, j_i)` fails GoS-1 is rejected by the coordinator and would be rejected by
+  every verifier anyway.
+- **Stamping in the wrong chronon (L4).** Counts as L3 evidence only.
+- **Participant equivocation.** A participant that stamps two different Ms of one round, or JOINs with two
+  different heads for one chronon, produces two signed contradictory statements: evidence for probity, and for
+  collision detection if the heads differ for the same chronon (§18.5).
+- **Coordinator equivocation.** Two Ms for one `round_id`, both signed by C, split participants. Each subset's
+  evidence stays true (the causal argument is per M); the two signed Ms are equivocation evidence against C.
+  Participants exchange `H(M)` in RECEIPT/OUTCOME, so equivocation is detected within the round.
+- **Sybil participants** inflate n but cannot create false constraints; whether they count as independent is the
+  GoS independence policy (`dom`, probity, FamilyRecord; `FORETIAS_USE_CASES_SPEC.md` Q3).
+
+### 14.6 Recording and grading partial outcomes honestly
+
+```
+RoundOutcome {
+  round_id, level: L3 | L4, coordinator, M_digest,
+  intended: Vec<Fingerprint>,                        // from INVITE
+  joined:   Vec<Fingerprint>,                        // heads in M
+  stamped:  Vec<(Fingerprint, chronon, receipt_digest)>,
+  sync_subset: Vec<Fingerprint>,                     // L4: stamped in the chronon named in M
+  missed:   Vec<(Fingerprint, reason)>,              // NoJoin | LateManifest | ChrononClosed | NoReceipt | InvalidEvidence
+  equivocation: Vec<EvidenceRef>,
+}
+```
+
+- **G-1.** Grades use only `stamped` / `sync_subset` members whose evidence the verifier checked (§9.3).
+- **G-2.** Reports state "k of n intended" so a reader sees partial success, e.g. `GoS-2[k=5 of 8 invited,
+  sync=[4, 60 s]]`.
+- **G-3.** A verifier never trusts `RoundOutcome` lists; it recomputes membership from receipts and M (the outcome
+  is a cache).
+
+### 14.7 Scaling: aggregation trees
+
+For n beyond what one coordinator can serve within one chronon (Q14: default cap 64 per star), sub-coordinators
+collect JOINs from their members and send a signed sub-manifest; the root manifest contains the sub-manifest
+digests; each participant stamps `H(M_root)` and keeps the path `M_root → sub-manifest → own head`. The causal
+argument composes: every head is inside a sub-manifest, inside M_root, so `S_x ≺ M_root ≺ E_i` for all x, i.
+Depth d costs about 2d one-way delays more per round, which must fit inside the participants' chronons (L4) or a
+few chronons (L3).
+
+---
+
+## 15. L4 — n-Way Synchronicity
+
+### 15.1 Definition
+
+An L3 round with two extra rules: (a) each participant stamps `H(M)` **in the chronon whose opening evidence it put
+in M** (j_i), and (b) the round carries a round secret, so every leaf has a tag that only round members can make.
+
+### 15.2 Why it proves overlap of all successful chronons
+
+For every i, x in the sync subset S: `S_x(j_x) ≺ M` (x's head is in M) and `M ≺ E_i(j_i)` (i stamped `H(M)` in
+j_i). So for all i, x: `S_x(j_x) ≺ E_i(j_i)`, and the creation of M lies inside every chronon j_i, i ∈ S. All |S|
+chronons overlap, with M as a common witness event. (On a single time line this is also Helly's property for
+intervals; the causal form does not need a common time line.)
+
+### 15.3 Round secret for n parties
+
+- Each participant's JOIN carries `nonce_i`. The coordinator chooses a fresh 32-byte `seed`, and in MANIFEST sends,
+  per participant, `ct_i = ML-KEM-1024.Encaps(ek_i)` together with `AES-256-GCM(k_i, seed)` where
+  `k_i = HKDF-SHA-384(ss_i, info = "foretias/sync-n/wrap" ‖ round_id ‖ i)`.
+- Round secret: `s = HKDF-SHA-384(ikm = seed, salt = H(nonce_1 ‖ … ‖ nonce_n in M order), info =
+  "foretias/sync-n/v1" ‖ round_id ‖ H(M_without_ct))`; M carries the commitment `c = SHA-384("foretias/sync/commit" ‖ s)`.
+- Leaf of i: `{ "sync-n", H(M), tag_i = HMAC-SHA-384(s, i ‖ j_i ‖ H(M)) }`.
+- The per-participant `ct_i` and wrapped seed travel in the MANIFEST message but outside the signed core of M
+  (M carries their digest), keeping M small (one ML-KEM-1024 ciphertext is 1,568 B).
+- Reveal: the coordinator (or, if it fails, any member) publishes s in the OUTCOME; anyone checks c and the tags.
+- Contribution: participants contribute nonces, so the coordinator alone cannot choose s; it can still withhold the
+  seed from some participants, which only removes them from the sync subset (liveness, not safety).
+
+### 15.4 Recorded, verified, failure modes
+
+Recorded as L3 (§13.4) plus `sync_subset`, s after reveal, and the commitment. Verification: §12.5 steps 1–5
+generalised: M signed by C; every head in M at GoS-1; each member's receipt in exactly the chronon named in M; tag
+valid under the revealed s; conclusion per §15.2 for the members that pass. Failure modes: those of §12.5 and
+§14.5; in particular a participant whose declared chronon closes before MANIFEST arrives drops to L3 for that
+round (`missed: ChrononClosed`).
+
+---
+
+## 16. Cost per Level and n
+
+Assumptions (v2): ML-DSA-87 signature 4,627 B, verify ≈ 85 µs, sign ≈ 195 µs (this host,
+`CNSA2_PQC_MIGRATION_SPEC.md` §7.1); a stamp is a Merkle leaf (≈ 130 B, no extra pen signature); receipt ≈ 0.3–1.1 KB
+compact; ML-KEM-1024 encaps/decaps 20–50 µs, ciphertext 1,568 B; a head reference ≈ 100 B (fingerprint + chronon +
+digest).
+
+| Level | Messages per round | New ML-DSA-87 signatures | KEM ops | Leaves (stamps) | Stored per participant per round |
+|---|---|---|---|---|---|
+| L0 | 1 fetch (+1 push) | 0 (+1 if push is signed) | 0 | 1 | ≈ 1 KB (receipt + head ref) |
+| L1 (per pair) | 2 fetch + 2 stamp req/resp | 1–2 (request envelopes, CNSA Q6) | 0 | 2 | ≈ 2 KB |
+| L2 (per pair) | 6 (PROPOSE, ACCEPT, CONFIRM, 2×RECEIPT, OUTCOME) | 3–4 (PROPOSE, M, OUTCOME, opt. CONFIRM) | 1 encaps + 1 decaps | 2 | ≈ 17 KB (M + sig ≈ 5 KB, 2 receipts, outcome ≈ 5 KB) |
+| L3 (n, star) | ≈ 5n (INVITE, JOIN, MANIFEST, ACK/RECEIPT, OUTCOME) | n (JOINs) + 2 (M, OUTCOME) | 0 | n | M ≈ 5 KB + 0.1 KB·n, own receipt, outcome ≈ 5 KB + 0.05 KB·n |
+| L4 (n, star) | ≈ 5n | n + 2 | n encaps (C) + n decaps | n | as L3 + 1.6 KB (own ct) + s |
+| Pairwise L1 among n (for comparison) | ≈ 4n(n−1) | up to 2n(n−1) | 0 | 2n(n−1) | ≈ 2 KB·(n−1) |
+
+Worked numbers: n = 64, one round per chronon: L4 costs the coordinator 64 encaps (≈ 3 ms), 66 signatures
+(≈ 13 ms sign for its own 2, ≈ 5.5 ms to verify 64 JOINs), a MANIFEST ≈ 11 KB core plus 64 × ≈ 1.7 KB per-member
+parts; each member stores ≈ 20 KB per round. Pairwise L1 among 64 would need 8,064 stamps and ≈ 16,000 messages
+per full sweep. At 60 s chronons and a round every 10 chronons, a member of a 64-family L4 group stores ≈ 1 GB per
+decade for round records: about 2.6% of its own chain (39 GB/decade, CNSA §8).
+
+---
+
+## 17. Scale Classes
+
+Classes as in `FORETIAS_USE_CASES_SPEC.md` §8. "Feasible" for L2/L4 requires chronon length > ≈ 2 × one-way delay
++ processing (§12.6).
+
+| Class | One-way delay | Typical chronon | L0/L1 | L2 | L3 | L4 |
+|---|---|---|---|---|---|---|
+| Embedded / PCIe | ns–µs | µs–ms (often `Derived`) | yes; symmetric tags inside a device (CNSA §7.4) with ML-DSA anchoring upward | yes, tightest (µs overlap); KEM per round may be replaced by a boot-time device key schedule (Q15) | fixed membership, fixed coordinator (root complex / TPM) | yes; one bus round within a µs–ms chronon |
+| Desktop / LAN | 0.1–1 ms | 1–60 s | yes | yes | yes | yes, n up to the star cap per chronon |
+| Planet-wide | 50–300 ms | 60 s | yes | yes (≥ 1 s chronons reliable) | yes, trees for large n | yes with depth-1–2 trees at 60 s |
+| Earth–Moon | ≈ 1.28 s | 60 s | yes | yes at 60 s; not at 1 s | yes | yes at 60 s with small trees |
+| Interplanetary (Mars 3–22 min, deep space) | minutes–hours | 60 s | yes, store-and-forward (DTN Bundle Protocol, RFC 9171 [R9]) | **windowed** only (§17.1) | yes (rounds span many chronons) | windowed only |
+
+### 17.1 Windowed synchronicity for long delays
+
+When delay exceeds chronon length, L2/L4 prove overlap of **windows** instead of single chronons: a window is W
+consecutive chronons (e.g. a local epoch, `epoch_length_chronons`). The opening evidence is that of the window's
+first chronon; "stamp inside the declared chronon" becomes "stamp inside the declared window". The causal argument
+is unchanged with S = opening of the window's first chronon and E = closing of its last. The report states the
+window length (`sync=[n, W chronons]`). For Mars at 60 s chronons, W ≈ 60 (one hour) covers the worst-case one-way
+delay of ≈ 22 min (2d + processing < 60 min); the descriptor's reference-frame notes and light-time estimates appear as "estimates from claims" (M-2).
+
+Relativistic rate differences (§7.6) never affect feasibility, only the staircase shape: at 56 µs/day (Moon) or
+38 µs/day (GPS) the effect is below one 60 s chronon over centuries; for a fast spacecraft it is visible within
+days and the mapping shows it.
+
+---
+
+## 18. Security Analysis
+
+### 18.1 Collusion
+
+- Two colluding families can produce genuine L1/L2 evidence at will; they cannot produce evidence of a **false**
+  causal order, because opening evidence cannot precede its production and a v2 stamp cannot follow its chronon's
+  close. What collusion buys is *selective* evidence (attesting only convenient chronons) and *loose* evidence, not
+  false evidence.
+- Collusion that defeats GoS-2 is a witness-independence problem (k colluding witnesses), handled by the GoS
+  independence policy, not by the protocol.
+
+### 18.2 Sybil witnesses
+
+Rounds make sybils cheap to include. Sybils cannot create false constraints, but they inflate k. Grades count only
+independent witnesses per policy (`dom`, probity score, FamilyRecord/operator identity, registration age;
+`FORETIAS_USE_CASES_SPEC.md` G6, Q3). L3/L4 reports list members, so policies can be applied after the fact.
+
+### 18.3 Equivocation
+
+- Coordinator: two Ms per round (§14.5). Participant: two JOIN heads for one chronon, two Ms stamped, two closes for
+  one chronon (v2 equivocation, CNSA §14.1). All are pairs of signed contradictory statements, retained as evidence
+  and fed to probity; the last two also to collision detection (§18.5).
+- Equivocation never creates a false overlap or false order claim; it only splits or shrinks success sets.
+
+### 18.4 Replay and precomputation
+
+Bound by round_id, fingerprints, chronon numbers, heads, contributory nonces and KEM randomness (§12.7). Old
+evidence replayed to a verifier is still true evidence of what it claims (stamps are not invalidated by age); it
+cannot be relabelled to other chronons.
+
+### 18.5 Relation to collision detection (`FORETIAS_2_P2P_7`)
+
+A cloned identity (two processes with one TBID) produces two different heads for one chronon number, or two
+closes. JOINs and Ms collect heads from many families in one place, so rounds raise the chance that two heads of
+one TBID meet; the detector gains a new input: "two valid opening records for (TBID, chronon) with different
+digests" → `CollisionEvent::Confirmed` (signed proof, as with heartbeats). Dormancy rules are unchanged.
+
+### 18.6 Relation to epoch consensus (`FORETIAS_2_P2P_8`)
+
+An L3/L4 manifest is a snapshot of chain heads, which is exactly the "calendar heads" field GoS-4 lacks
+(`FORETIAS_USE_CASES_SPEC.md` G9). If a threshold of an epoch committee signs the manifest digest (list of
+ML-DSA-87 signatures, CNSA Q11), the round becomes an epoch anchor. This spec does not specify that; it records
+the fit (Q16). FROST is not used (dropped by the CNSA Major).
+
+### 18.7 Denial of service
+
+Rounds are initiated only toward peers reached through `CommunerdetteLine`; inbound PROPOSE/INVITE/JOIN are rate
+limited like stamps (§8.6 RL-1 buckets, separate class), bounded in size, and refused when the in-flight cap is
+reached (as attestation today). A synchronicity round never blocks tick recording or local verify (priority 3).
+ML-KEM decapsulation of hostile ciphertexts is constant-time with implicit rejection (FIPS 203), so a flood costs
+≈ 50 µs per message at worst before the rate limit.
+
+### 18.8 Trust boundary
+
+All inbound round messages are `Unprocessed<...>` in Communerd handlers, become `CleanAuthenticated<...>` only
+after signature, size, and GoS-1 checks of every embedded head and receipt, and are stored as `Externalized<...>`.
+Calendar signs its own messages (PROPOSE, M, OUTCOME) at the boundary; Chronomatter signs/commits leaves; no
+component signs for another (AGENTS.md signing boundary).
+
+---
 
 ## O. Open Questions for the Human
 
@@ -713,6 +1242,22 @@ written as `#[ignore = "chronon (B): lands with CNSA v2"]` so they are ready (Q1
   family for `Serialized`/`Derived`?
 - **Q7 (§7.4).** Default windows for published rate ratios (e.g. last 60 and last 1,440 chronons)?
 - **Q8 (§6).** Is the plain-language text of §6.1 the voice you want in docs and CLI help?
+- **Q9 (§9.3).** Add the GoS-2 parameters `bound` (one-sided / two-sided) and `sync=[n, w]`, or report
+  synchronicity as a separate axis?
+- **Q10 (§9.4).** Agree that L2–L4 are implemented only after CNSA Phase 4 (committed stamp set), with v1 prototypes
+  allowed in tests only?
+- **Q11 (§12.4).** Reveal the round secret immediately after the round (third-party verifiable at once), or after a
+  configurable delay (privacy of relationships)? *Recommended: immediately by default.*
+- **Q12 (§12.4).** Allow the TLS exporter instead of a per-round ML-KEM encapsulation when a PQ TLS session exists?
+  *Recommended: yes, as an optimisation; KEM is normative.*
+- **Q13 (§14.4).** Default round timeouts (in chronons) and the default round cadence (every N clock chronons)?
+- **Q14 (§14.7).** Star cap per coordinator (proposed 64) before aggregation trees are used?
+- **Q15 (§17).** Inside a device (embedded class), may synchronicity rounds use a boot-time symmetric key schedule
+  instead of a KEM per round, with periodic ML-DSA anchoring to the parent family?
+- **Q16 (§18.6).** Should a later Major make threshold-endorsed L3/L4 manifests the GoS-4 epoch anchor (calendar
+  heads)?
+- **Q17 (§14.3).** Approve best-effort rounds with explicit partial outcomes (no atomic commit) as the L3/L4
+  coordination model?
 
 ## R. References
 
