@@ -1,13 +1,28 @@
 //! Chronomatter — autonomous ticking, stamping, and verification.
 //!
 //! Chronomatter (*Chronos fidelis authenticus*) is a time being with its own TBID.
-//! It owns autonomous tick timer, per-tick keypair generation, stamping, and verification.
-//! Calendar receives tick notifications via `TickObserver` callback.
+//! It owns autonomous tick timer, per-chronon pens (signing keys), stamping, and
+//! verification. Calendar receives tick notifications via `TickObserver` callback.
+//!
+//! # Chronon semantics (B1, `CHRONON_SYNCHRONICITY_SPEC.md` §3, §8.2)
+//!
+//! Human definition (2026-12-28): "A Chronon has always been the smallest unit
+//! of time for a time being. Between clock ticks, every single event is signed
+//! to that chronon." Chronon `k` opens when record `k` is produced (it carries
+//! pen `k`'s public key) and closes when pen `k` makes its last signature, the
+//! forward signature on record `k + 1`; pen `k` is then cryptographically
+//! disabled (C-4). Every stamp made in between is signed by pen `k` and carries
+//! chronon number `k`; record `k + 1` commits how many stamps pen `k` made.
+//!
+//! What advances the chronon depends on the [`ChrononSource`]: for
+//! [`ChrononSource::Oscillator`] only the daemon clock does (a stamp never
+//! does); for [`ChrononSource::Serialized`] every stamp opens a new chronon.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
 
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
@@ -25,9 +40,88 @@ use crate::foretias::{
     ForetisRecord,
 };
 
-struct TickKeyPair {
+/// What advances a family's chronons (`CHRONON_SYNCHRONICITY_SPEC.md` §4).
+///
+/// `Event` and `Derived` sources are specified but not yet implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChrononSource {
+    /// The local clock closes a chronon every `chronon_ns`; stamps never do.
+    Oscillator,
+    /// Every stamp opens a new chronon (`foretias-v1.md` §2.1 `serialized = True`).
+    Serialized,
+}
+
+impl ChrononSource {
+    /// The source implied by a chronon length: `0` means no clock, so serialized.
+    #[must_use]
+    pub fn from_chronon_ns(chronon_ns: u64) -> Self {
+        if chronon_ns == 0 {
+            Self::Serialized
+        } else {
+            Self::Oscillator
+        }
+    }
+
+    /// Lower-case name used in logs, status output and help text.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Oscillator => "oscillator",
+            Self::Serialized => "serialized",
+        }
+    }
+}
+
+/// Upper bound on de-duplication entries kept for one chronon (Q3 default).
+///
+/// Beyond it, a repeated identical request in the same chronon is signed as a
+/// separate stamp (later claimed time) rather than letting the table grow
+/// without bound; inbound stamp rate limits keep real traffic far below it.
+const MAX_DEDUP_ENTRIES_PER_CHRONON: usize = 65_536;
+
+/// The one-chronon signing key of this Chronomatter (spec §3.1).
+///
+/// A pen is bound to the chronon it was generated for. Its last act is
+/// [`Pen::sign_close`], which consumes it: the opaque key handle is released
+/// and the C11 core zeroizes the encrypted key material, so the chronon is
+/// cryptographically disabled from signing anything further.
+struct Pen {
+    chronon: u64,
     pub_key: [u8; 32],
     priv_key: PrivKeyHandle,
+}
+
+impl Pen {
+    fn generate(chronon: u64) -> Result<Self, NodeError> {
+        let priv_key = PrivKeyHandle::generate().map_err(NodeError::Crypto)?;
+        let pub_key = priv_key.public_key().map_err(NodeError::Crypto)?;
+        Ok(Self {
+            chronon,
+            pub_key,
+            priv_key,
+        })
+    }
+
+    fn sign(&self, msg: &[u8]) -> Result<Vec<u8>, NodeError> {
+        let sig = self.priv_key.sign(msg).map_err(NodeError::Crypto)?;
+        Ok(sig.bytes.to_vec())
+    }
+
+    /// The pen's final signature (the forward signature on the next record).
+    /// Consuming `self` makes any later signature by this pen unrepresentable.
+    fn sign_close(self, msg: &[u8]) -> Result<Vec<u8>, NodeError> {
+        self.sign(msg)
+    }
+}
+
+/// State changed only while chronon production is serialized.
+#[derive(Default)]
+struct Production {
+    /// Pen of the open chronon; `None` before genesis.
+    pen: Option<Pen>,
+    /// Stamps already made in the open chronon, by `(content_hash, echo)` (Q3).
+    stamped: HashMap<([u8; 32], String), StampedForetis>,
 }
 
 pub struct Chronomatter {
@@ -36,24 +130,24 @@ pub struct Chronomatter {
     tbid_secret: Option<TbidSecret>,
     tbn: String,
     current_tick: AtomicU64,
-    keypairs: RwLock<Vec<TickKeyPair>>,
     crypto: Arc<dyn CryptoServer>,
     clock: Arc<dyn Clock>,
     tick_observer: Arc<dyn TickObserver>,
     mutual_attest_observer: Option<Arc<dyn MutualAttestObserver>>,
     chronon_ns: u64,
+    source: ChrononSource,
     daemon_handle: Mutex<Option<JoinHandle<()>>>,
     is_dormant: AtomicBool,
-    /// Per-tick stamp counter — counts user-initiated stamps since last tick advance.
-    /// Does not include auto-attestation itself, but may include mutual attestations.
+    /// Stamps signed by the open chronon's pen; record `k + 1` commits pen `k`'s
+    /// count (spec §8.2 item 3). Excludes auto-attestation itself, includes
+    /// mutual-attestation stamps.
     chronon_stamp_count: AtomicU64,
-    /// Serializes chronon production (stamp and daemon tick). Each produced
-    /// chronon takes the next number, generates its key, signs with the
-    /// current/previous keys by relative index and emits its record; without
-    /// this, a racing stamp and tick interleave those steps, so records reach
-    /// the observer out of order (and are dropped by the Calendar) or are signed
-    /// with another chronon's key.
-    production: Mutex<()>,
+    /// Serializes chronon production (stamp and daemon tick) and owns the pen.
+    /// A racing stamp and tick each take this lock, so a stamp lands in
+    /// whichever chronon holds it first and is signed by that chronon's pen;
+    /// records reach the observer in order and are never signed with another
+    /// chronon's key.
+    production: Mutex<Production>,
 }
 
 /// Result of building an auto-attestation: (signature, slow_signature, nonce, stamp_count).
@@ -63,6 +157,7 @@ type AutoAttestationResult = (Vec<u8>, Vec<u8>, [u8; 16], u64);
 type GenesisAttestationParts = (Vec<u8>, Vec<u8>, [u8; 16], u64, u32);
 
 impl Chronomatter {
+    /// Create a Chronomatter whose source follows `chronon_ns` (`0` = serialized).
     pub fn new(
         chronon_ns: u64,
         tick_observer: Arc<dyn TickObserver>,
@@ -76,16 +171,16 @@ impl Chronomatter {
             tbid_secret: Some(tbid_secret),
             tbn,
             current_tick: AtomicU64::new(0),
-            keypairs: RwLock::new(Vec::new()),
             crypto,
             clock: Arc::new(crate::clock::SystemClock),
             tick_observer,
             mutual_attest_observer: None,
             chronon_ns,
+            source: ChrononSource::from_chronon_ns(chronon_ns),
             daemon_handle: Mutex::new(None),
             is_dormant: AtomicBool::new(false),
             chronon_stamp_count: AtomicU64::new(0),
-            production: Mutex::new(()),
+            production: Mutex::new(Production::default()),
         })
     }
 
@@ -113,16 +208,16 @@ impl Chronomatter {
             tbid_secret: None,
             tbn,
             current_tick: AtomicU64::new(latest_tick),
-            keypairs: RwLock::new(Vec::new()),
             crypto,
             clock: Arc::new(crate::clock::SystemClock),
             tick_observer,
             mutual_attest_observer: None,
             chronon_ns: 0,
+            source: ChrononSource::Serialized,
             daemon_handle: Mutex::new(None),
             is_dormant: AtomicBool::new(true),
             chronon_stamp_count: AtomicU64::new(0),
-            production: Mutex::new(()),
+            production: Mutex::new(Production::default()),
         })
     }
 
@@ -163,6 +258,12 @@ impl Chronomatter {
         self.chronon_ns
     }
 
+    /// What advances this family's chronons.
+    #[must_use]
+    pub fn source(&self) -> ChrononSource {
+        self.source
+    }
+
     /// Sign a message with this TBID's secret key (Ed25519 + SLH-DSA combined).
     ///
     /// Returns Ed25519_SIG(64) ‖ SLH-DSA_SIG(49856) = 49920 bytes.
@@ -181,9 +282,20 @@ impl Chronomatter {
             .map_err(crate::error::NodeError::Crypto)
     }
 
-    /// Return the public key of the most recently generated tick keypair, if any.
+    /// Return the public key of the open chronon's pen, if any.
     pub fn latest_public_key(&self) -> Option<[u8; 32]> {
-        self.keypairs.read().last().map(|kp| kp.pub_key)
+        self.production.lock().pen.as_ref().map(|pen| pen.pub_key)
+    }
+
+    /// Public keys of the pens this Chronomatter can still sign with.
+    #[cfg(test)]
+    fn retained_pen_public_keys(&self) -> Vec<[u8; 32]> {
+        self.production
+            .lock()
+            .pen
+            .iter()
+            .map(|pen| pen.pub_key)
+            .collect()
     }
 
     /// Set the mutual-attestation observer (for metrics).
@@ -191,98 +303,34 @@ impl Chronomatter {
         self.mutual_attest_observer = Some(observer);
     }
 
-    fn generate_and_store_keypair(&self) -> Result<(), NodeError> {
-        let handle = PrivKeyHandle::generate().map_err(NodeError::Crypto)?;
-        let pub_key = handle.public_key().map_err(NodeError::Crypto)?;
-        let kp = TickKeyPair {
-            pub_key,
-            priv_key: handle,
+    /// Open the next chronon: generate its pen, build its record, close the
+    /// previous pen with its forward signature, and notify the observer.
+    ///
+    /// Must be called with the production lock held (`production` is that guard's
+    /// target). Returns the new chronon number.
+    fn open_next_chronon(&self, production: &mut Production) -> Result<u64, NodeError> {
+        let tick = self.current_tick.load(SeqCst) + 1;
+        let new_pen = Pen::generate(tick)?;
+        // The previous pen leaves the production state here; building the
+        // record consumes it (its forward signature is its last act).
+        let prev_pen = production.pen.take();
+        production.stamped.clear();
+        let record = if tick == 1 {
+            self.build_genesis_tick_record(&new_pen)?
+        } else {
+            let prev_pen = prev_pen
+                .ok_or_else(|| NodeError::Internal("missing previous chronon's pen".into()))?;
+            self.build_regular_tick_record(prev_pen, &new_pen)?
         };
-        let mut keypairs = self.keypairs.write();
-        keypairs.push(kp);
-        // REQ-Z4.3: retain only current + previous; evict older.
-        while keypairs.len() > 2 {
-            let _ = keypairs.remove(0);
-        }
-        Ok(())
-    }
-
-    fn sign_with_keypair(&self, relative_idx: usize, msg: &[u8]) -> Result<Vec<u8>, NodeError> {
-        let keypairs = self.keypairs.read();
-        let len = keypairs.len();
-        let idx = len.checked_sub(relative_idx + 1).ok_or_else(|| {
-            NodeError::Internal(format!(
-                "keypair relative index {} out of range (len={})",
-                relative_idx, len
-            ))
-        })?;
-        let kp = keypairs
-            .get(idx)
-            .ok_or_else(|| NodeError::Internal(format!("keypair index {idx} out of range")))?;
-        let sig = kp.priv_key.sign(msg).map_err(NodeError::Crypto)?;
-        Ok(sig.bytes.to_vec())
-    }
-
-    /// Public keys of the pens this Chronomatter can still sign with.
-    #[cfg(test)]
-    fn retained_pen_public_keys(&self) -> Vec<[u8; 32]> {
-        self.keypairs.read().iter().map(|kp| kp.pub_key).collect()
-    }
-
-    fn keypair_pub(&self, relative_idx: usize) -> Option<[u8; 32]> {
-        let keypairs = self.keypairs.read();
-        let len = keypairs.len();
-        let idx = len.checked_sub(relative_idx + 1)?;
-        keypairs.get(idx).map(|kp| kp.pub_key)
-    }
-
-    fn build_auto_attestation(
-        &self,
-        tick: u64,
-        new_pub: [u8; 32],
-    ) -> Result<AutoAttestationResult, NodeError> {
-        let tbid_str = self.tbid.to_hex();
-        let stamps = self.chronon_stamp_count.swap(0, SeqCst);
-
-        if tick == 1 {
-            let (attest_blob, nonce) = auto_attestation_blob_with_count(
-                &tbid_str, tick, &new_pub, tick, &new_pub, stamps,
-            )?;
-            let sig = self.sign_with_keypair(0, &attest_blob)?;
-            Ok((sig.clone(), sig, nonce, stamps))
-        } else {
-            let prev_pub = self
-                .keypair_pub(1)
-                .ok_or_else(|| NodeError::Internal("missing previous keypair".into()))?;
-
-            let (attest_blob, nonce) = auto_attestation_blob_with_count(
-                &tbid_str,
-                tick - 1,
-                &prev_pub,
-                tick,
-                &new_pub,
-                stamps,
-            )?;
-            let forward_sig = self.sign_with_keypair(1, &attest_blob)?;
-            let backward_sig = self.sign_with_keypair(0, &attest_blob)?;
-            Ok((forward_sig, backward_sig, nonce, stamps))
-        }
-    }
-
-    fn build_tick_record(&self, tick: u64, new_pub: [u8; 32]) -> Result<ChrononRecord, NodeError> {
-        if tick == 1 {
-            self.build_genesis_tick_record(tick, new_pub)
-        } else {
-            self.build_regular_tick_record(tick, new_pub)
-        }
+        self.current_tick.store(tick, SeqCst);
+        self.tick_observer
+            .on_tick_advance(TickNumber(tick), &new_pen.pub_key, &record);
+        production.pen = Some(new_pen);
+        Ok(tick)
     }
 
     /// Build a genesis tick record (tick == 1) with optional PQC signing.
-    fn build_genesis_tick_record(
-        &self,
-        tick: u64,
-        new_pub: [u8; 32],
-    ) -> Result<ChrononRecord, NodeError> {
+    fn build_genesis_tick_record(&self, pen: &Pen) -> Result<ChrononRecord, NodeError> {
         let alg = self.crypto.signature_algorithm().to_id_string().to_string();
 
         if let Some(ref obs) = self.mutual_attest_observer {
@@ -291,10 +339,10 @@ impl Chronomatter {
 
         let (forward_foretis, backward_foretis, aa_nonce, stamps, tb_version) =
             if let Some(secret) = &self.tbid_secret {
-                self.build_genesis_with_pqc(tick, new_pub, secret)?
+                self.build_genesis_with_pqc(pen, secret)?
             } else {
                 warn!("no TBID secret available for genesis tick signing");
-                self.build_genesis_without_pqc(tick, new_pub)?
+                self.build_genesis_without_pqc(pen)?
             };
 
         if let Some(ref obs) = self.mutual_attest_observer {
@@ -302,8 +350,8 @@ impl Chronomatter {
         }
 
         ChrononRecord::builder()
-            .chronon_number(tick)
-            .public_key(new_pub.to_vec().into())
+            .chronon_number(pen.chronon)
+            .public_key(pen.pub_key.to_vec().into())
             .signature_algorithm(alg)
             .forward_foretis(forward_foretis.into())
             .backward_foretis(backward_foretis.into())
@@ -317,11 +365,10 @@ impl Chronomatter {
     /// Build genesis auto-attestation with PQC genesis signature.
     fn build_genesis_with_pqc(
         &self,
-        tick: u64,
-        new_pub: [u8; 32],
+        pen: &Pen,
         secret: &TbidSecret,
     ) -> Result<GenesisAttestationParts, NodeError> {
-        let genesis_blob = genesis_tbid_blob(&self.tbid, tick, &new_pub);
+        let genesis_blob = genesis_tbid_blob(&self.tbid, pen.chronon, &pen.pub_key);
         let genesis_sig = secret.sign(&genesis_blob).map_err(NodeError::Crypto)?;
         info!(
             genesis_blob_len = genesis_blob.len(),
@@ -333,13 +380,13 @@ impl Chronomatter {
         let tbid_str = self.tbid.to_hex();
         let (attest_blob, nonce) = auto_attestation_blob_with_genesis(
             &tbid_str,
-            tick,
-            &new_pub,
+            pen.chronon,
+            &pen.pub_key,
             &genesis_sig,
             stamps_count,
         )?;
 
-        let ed_sig = self.sign_with_keypair(0, &attest_blob)?;
+        let ed_sig = pen.sign(&attest_blob)?;
 
         let mut forward = Vec::with_capacity(ed_sig.len() + genesis_sig.len());
         forward.extend_from_slice(&ed_sig);
@@ -352,27 +399,57 @@ impl Chronomatter {
     }
 
     /// Build genesis auto-attestation without PQC (tb_version = 0).
-    fn build_genesis_without_pqc(
-        &self,
-        tick: u64,
-        new_pub: [u8; 32],
-    ) -> Result<GenesisAttestationParts, NodeError> {
-        let result = self.build_auto_attestation(tick, new_pub);
+    fn build_genesis_without_pqc(&self, pen: &Pen) -> Result<GenesisAttestationParts, NodeError> {
+        let tbid_str = self.tbid.to_hex();
+        let stamps = self.chronon_stamp_count.swap(0, SeqCst);
+        let result = auto_attestation_blob_with_count(
+            &tbid_str,
+            pen.chronon,
+            &pen.pub_key,
+            pen.chronon,
+            &pen.pub_key,
+            stamps,
+        )
+        .and_then(|(blob, nonce)| pen.sign(&blob).map(|sig| (sig, nonce)));
         if let Some(ref obs) = self.mutual_attest_observer {
             match &result {
                 Ok(_) => obs.on_mutual_attest_ok(),
                 Err(_) => obs.on_mutual_attest_failed(),
             }
         }
-        let (fwd, bwd, nonce, stamps_count) = result?;
-        Ok((fwd, bwd, nonce, stamps_count, 0u32))
+        let (sig, nonce) = result?;
+        Ok((sig.clone(), sig, nonce, stamps, 0u32))
+    }
+
+    /// Auto-attestation between chronon `k` (closing, `prev_pen`) and `k + 1`.
+    ///
+    /// The blob commits pen `k`'s stamp count; the forward signature by pen `k`
+    /// is its last signature, after which pen `k` is cryptographically disabled.
+    fn build_auto_attestation(
+        &self,
+        prev_pen: Pen,
+        new_pen: &Pen,
+    ) -> Result<AutoAttestationResult, NodeError> {
+        let tbid_str = self.tbid.to_hex();
+        let stamps = self.chronon_stamp_count.swap(0, SeqCst);
+        let (attest_blob, nonce) = auto_attestation_blob_with_count(
+            &tbid_str,
+            prev_pen.chronon,
+            &prev_pen.pub_key,
+            new_pen.chronon,
+            &new_pen.pub_key,
+            stamps,
+        )?;
+        let forward_sig = prev_pen.sign_close(&attest_blob)?;
+        let backward_sig = new_pen.sign(&attest_blob)?;
+        Ok((forward_sig, backward_sig, nonce, stamps))
     }
 
     /// Build a regular tick record (tick > 1) using auto-attestation.
     fn build_regular_tick_record(
         &self,
-        tick: u64,
-        new_pub: [u8; 32],
+        prev_pen: Pen,
+        new_pen: &Pen,
     ) -> Result<ChrononRecord, NodeError> {
         let alg = self.crypto.signature_algorithm().to_id_string().to_string();
 
@@ -380,7 +457,7 @@ impl Chronomatter {
             obs.on_mutual_attest_sent();
         }
 
-        let result = self.build_auto_attestation(tick, new_pub);
+        let result = self.build_auto_attestation(prev_pen, new_pen);
         if let Some(ref obs) = self.mutual_attest_observer {
             match &result {
                 Ok(_) => obs.on_mutual_attest_ok(),
@@ -390,8 +467,8 @@ impl Chronomatter {
         let (forward_foretis, backward_foretis, aa_nonce, stamps) = result?;
 
         ChrononRecord::builder()
-            .chronon_number(tick)
-            .public_key(new_pub.to_vec().into())
+            .chronon_number(new_pen.chronon)
+            .public_key(new_pen.pub_key.to_vec().into())
             .signature_algorithm(alg)
             .forward_foretis(forward_foretis.into())
             .backward_foretis(backward_foretis.into())
@@ -402,13 +479,16 @@ impl Chronomatter {
             .build()
     }
 
-    fn notify_observer(&self, tick: u64, pk: &[u8; 32], record: &ChrononRecord) {
-        self.tick_observer
-            .on_tick_advance(TickNumber(tick), pk, record);
-    }
-
     // ── Stamp ────────────────────────────────────────────────────────────────
 
+    /// Stamp `content` in the open chronon (spec §8.2 items 1–2).
+    ///
+    /// Oscillator source: the stamp is signed by the open chronon's pen and
+    /// never advances the chronon; if no chronon is open yet, it first opens
+    /// chronon 1 (genesis) through the tick path. Serialized source: the stamp
+    /// opens a new chronon and is signed by its pen. Within one chronon a
+    /// repeated identical `(content, echo)` request returns the existing stamp
+    /// (Q3 default).
     #[must_use = "stamping may fail (e.g. dormant mode, crypto error); the error must be handled"]
     pub fn stamp(&self, content: Vec<u8>, echo: String) -> Result<StampedForetis, NodeError> {
         if self.is_dormant.load(SeqCst) {
@@ -417,63 +497,68 @@ impl Chronomatter {
             ));
         }
 
-        let _producing = self.production.lock();
-        let tick = self.current_tick.fetch_add(1, SeqCst) + 1;
+        let content_hash = self.crypto.sha256(&content)?.bytes;
+        let mut production = self.production.lock();
+        match self.source {
+            ChrononSource::Oscillator => {
+                if production.pen.is_none() {
+                    self.open_next_chronon(&mut production)?;
+                }
+            }
+            ChrononSource::Serialized => {
+                self.open_next_chronon(&mut production)?;
+            }
+        }
 
-        // Increment stamp counter — this count is included in the auto-attestation blob
+        let key = (content_hash, echo);
+        if let Some(existing) = production.stamped.get(&key) {
+            return Ok(existing.clone());
+        }
+        let pen = production
+            .pen
+            .as_ref()
+            .ok_or_else(|| NodeError::Internal("no open chronon to stamp in".into()))?;
+        let stamped = self.sign_foretis(pen, content_hash, key.1.clone())?;
+        // Counted after the chronon is open, so the next record commits it.
         self.chronon_stamp_count.fetch_add(1, SeqCst);
-
-        self.create_foretis(tick, content, echo)
+        if production.stamped.len() < MAX_DEDUP_ENTRIES_PER_CHRONON {
+            production.stamped.insert(key, stamped.clone());
+        }
+        Ok(stamped)
     }
 
-    fn create_foretis(
+    /// Sign a `ForetisRecord` for `content_hash` with `pen` (chronon `pen.chronon`).
+    fn sign_foretis(
         &self,
-        tick: u64,
-        content: Vec<u8>,
+        pen: &Pen,
+        content_hash: [u8; 32],
         echo: String,
     ) -> Result<StampedForetis, NodeError> {
-        use crate::foretias::tick::StampedForetis;
-
-        let tbid = self.tbid;
-        let tbn = self.tbn.clone();
-
-        self.generate_and_store_keypair()?;
-        let new_pub = self
-            .keypair_pub(0)
-            .ok_or_else(|| NodeError::Internal("keypair not found after generation".into()))?;
-
-        let content_hash = self.crypto.sha256(&content)?;
-
         let now_ns = self
             .clock
             .now_ns()
             .map_err(|e| NodeError::Internal(format!("clock error: {e}")))?;
-        let time_being_reference_time = format!("UE+{now_ns}ns");
 
         // V2: ForetisRecord payload is signature-free
         let foretis = ForetisRecord {
-            chronon_number: tick,
-            content_hash: content_hash.bytes.into(),
-            tbid,
+            chronon_number: pen.chronon,
+            content_hash: content_hash.into(),
+            tbid: self.tbid,
             echo,
-            tbn,
-            time_being_reference_time,
+            tbn: self.tbn.clone(),
+            time_being_reference_time: format!("UE+{now_ns}ns"),
         };
 
-        // V2: sign postcard canonical bytes with the per-tick keypair
+        // V2: sign postcard canonical bytes with the open chronon's pen
         let sig_input = postcard::to_allocvec(&foretis)
             .map_err(|e| NodeError::Internal(format!("postcard serialize error: {e}")))?;
-
-        let signature_bytes = self.sign_with_keypair(0, &sig_input)?;
-        let sig_alg = self.crypto.signature_algorithm().to_id_string().to_string();
-
-        let record = self.build_tick_record(tick, new_pub)?;
-        self.notify_observer(tick, &new_pub, &record);
+        let signature_bytes = pen.sign(&sig_input)?;
+        let signature_algorithm = self.crypto.signature_algorithm().to_id_string().to_string();
 
         Ok(StampedForetis {
             foretis,
             signature_bytes,
-            signature_algorithm: sig_alg,
+            signature_algorithm,
         })
     }
 
@@ -584,16 +669,8 @@ impl Chronomatter {
             return Ok(());
         }
 
-        let _producing = self.production.lock();
-        let tick = self.current_tick.fetch_add(1, SeqCst) + 1;
-
-        self.generate_and_store_keypair()?;
-        let new_pub = self
-            .keypair_pub(0)
-            .ok_or_else(|| NodeError::Internal("keypair not found after generation".into()))?;
-
-        let record = self.build_tick_record(tick, new_pub)?;
-        self.notify_observer(tick, &new_pub, &record);
+        let mut production = self.production.lock();
+        let tick = self.open_next_chronon(&mut production)?;
         // Only the clock produces clock chronons; `stamp` never reaches here.
         self.tick_observer.on_clock_chronon(TickNumber(tick));
         info!(tick = tick, "Tick #{}", tick);
@@ -867,7 +944,10 @@ mod tests {
         let expected: Vec<u64> = (1..=len as u64).collect();
         assert_eq!(numbers, expected, "no gaps, no duplicates");
         let committed: u64 = cal.ticks.iter().map(|t| t.chronon_stamp_count).sum();
-        assert_eq!(committed, ROUNDS as u64, "records k+1 commit every pen-k stamp");
+        assert_eq!(
+            committed, ROUNDS as u64,
+            "records k+1 commit every pen-k stamp"
+        );
         for (i, stamped) in stamps.iter().enumerate() {
             let k = stamped.foretis.signing_chronon();
             for rec in cal.ticks.iter() {
@@ -946,9 +1026,19 @@ mod tests {
             assert_eq!(s.foretis.signing_chronon(), 2);
             verifies_only_under(&cm, s, format!("s{i}").as_bytes(), &cal);
         }
-        assert_eq!(cal.ticks[1].chronon_stamp_count, 0, "record 2 opened before any stamp");
-        assert_eq!(cal.ticks[2].chronon_stamp_count, 5, "record 3 commits pen 2's count");
-        assert!(cm.integrity_check(&*cal, None, None).unwrap().iter().all(|&v| v));
+        assert_eq!(
+            cal.ticks[1].chronon_stamp_count, 0,
+            "record 2 opened before any stamp"
+        );
+        assert_eq!(
+            cal.ticks[2].chronon_stamp_count, 5,
+            "record 3 commits pen 2's count"
+        );
+        assert!(cm
+            .integrity_check(&*cal, None, None)
+            .unwrap()
+            .iter()
+            .all(|&v| v));
     }
 
     /// Tick-rate exhaustion closed structurally: 1,000 stamps between two
@@ -958,7 +1048,9 @@ mod tests {
         let (cm, _last, calendar) = make_chronomatter();
         cm.daemon_tick().unwrap();
         for i in 0..1_000 {
-            let s = cm.stamp(format!("flood-{i}").into_bytes(), "e".into()).unwrap();
+            let s = cm
+                .stamp(format!("flood-{i}").into_bytes(), "e".into())
+                .unwrap();
             assert_eq!(s.foretis.chronon_number, 1);
         }
         assert_eq!(calendar.read().ticks.len(), 1);
@@ -981,16 +1073,26 @@ mod tests {
             let cal = calendar.read();
             assert_eq!(cal.ticks.len(), 1);
             assert!(cal.ticks[0].is_genesis());
-            assert_eq!(cal.ticks[0].chronon_stamp_count, 0, "genesis opened before the stamp");
+            assert_eq!(
+                cal.ticks[0].chronon_stamp_count, 0,
+                "genesis opened before the stamp"
+            );
             verifies_only_under(&cm, &s, b"early", &cal);
         }
         let s2 = cm.stamp(b"early-2".to_vec(), "e".into()).unwrap();
-        assert_eq!(s2.foretis.chronon_number, 1, "second stamp stays in chronon 1");
+        assert_eq!(
+            s2.foretis.chronon_number, 1,
+            "second stamp stays in chronon 1"
+        );
         cm.daemon_tick().unwrap();
         let cal = calendar.read();
         assert_eq!(cal.ticks.len(), 2);
         assert_eq!(cal.ticks[1].chronon_stamp_count, 2);
-        assert!(cm.integrity_check(&*cal, None, None).unwrap().iter().all(|&v| v));
+        assert!(cm
+            .integrity_check(&*cal, None, None)
+            .unwrap()
+            .iter()
+            .all(|&v| v));
     }
 
     /// Serialized source (`chronon_ns == 0`, `foretias-v1.md` §2.1
@@ -1018,7 +1120,11 @@ mod tests {
             verifies_only_under(&cm, s, format!("z{i}").as_bytes(), &cal);
         }
         let counts: Vec<u64> = cal.ticks.iter().map(|t| t.chronon_stamp_count).collect();
-        assert_eq!(counts, vec![0, 1, 1], "record k+1 commits pen k's single stamp");
+        assert_eq!(
+            counts,
+            vec![0, 1, 1],
+            "record k+1 commits pen k's single stamp"
+        );
     }
 
     /// C-4: at E(k) (pen k's forward signature on record k+1) pen k is
@@ -1042,7 +1148,10 @@ mod tests {
             "only the open chronon's pen remains signable"
         );
         let after = cm.stamp(b"in-2".to_vec(), "e".into()).unwrap();
-        assert_eq!(after.foretis.chronon_number, 2, "no stamp can be signed into chronon 1");
+        assert_eq!(
+            after.foretis.chronon_number, 2,
+            "no stamp can be signed into chronon 1"
+        );
     }
 
     /// Q3 default (spec §O, recommended for B1): a repeated identical
@@ -1057,9 +1166,16 @@ mod tests {
         assert_eq!(a.foretis.sig_input_bytes(), b.foretis.sig_input_bytes());
         assert_eq!(a.signature_bytes, b.signature_bytes);
         let c = cm.stamp(b"same".to_vec(), "other-echo".into()).unwrap();
-        assert_ne!(a.signature_bytes, c.signature_bytes, "different echo, different stamp");
+        assert_ne!(
+            a.signature_bytes, c.signature_bytes,
+            "different echo, different stamp"
+        );
         cm.daemon_tick().unwrap();
-        assert_eq!(calendar.read().ticks[1].chronon_stamp_count, 2, "duplicate counted once");
+        assert_eq!(
+            calendar.read().ticks[1].chronon_stamp_count,
+            2,
+            "duplicate counted once"
+        );
         let d = cm.stamp(b"same".to_vec(), "e".into()).unwrap();
         assert_eq!(d.foretis.chronon_number, 2);
         assert_ne!(a.signature_bytes, d.signature_bytes);

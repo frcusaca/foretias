@@ -505,7 +505,7 @@ async fn transmit_chronon_attestation(
 ) -> AttestationOutcome {
     let foretis_bytes = stamped.foretis().sig_input_bytes();
     let local_stamp_chronon = *stamped.foretis().chronon_number();
-    let echo = format!("attest-{local_stamp_chronon}");
+    let echo = attestation_echo("attest", target_tbid, ctx.attestation.next_echo_seq());
     match line.stamp(foretis_bytes, echo).await {
         Ok(remote_foretis) => {
             info!(
@@ -534,9 +534,39 @@ async fn transmit_chronon_attestation(
     }
 }
 
-/// Record the remote's gated stamp on our latest tick at or before the local
-/// stamp's chronon. The remote's tick at stamping time is fetched through the
-/// same `CommunerdetteLine`, so both enter Calendar as `CleanAuthenticated`.
+/// Echo for an attestation stamp request: `{kind}-{target prefix}-{seq}`.
+///
+/// Under B1 many attestations share one local chronon, so the chronon number
+/// alone (`attest-{chronon}`) no longer identifies an attempt (spec §8.2 item 6).
+pub(crate) fn attestation_echo(kind: &str, target_tbid: &str, seq: u64) -> String {
+    let prefix = target_tbid.get(..16).unwrap_or(target_tbid);
+    format!("{kind}-{prefix}-{seq}")
+}
+
+/// The local chronon that holds attestation evidence: exactly the chronon of
+/// the local stamp (spec §8.2 item 6). Under B1 that chronon's record exists
+/// before the stamp is signed, so a missing record is an error, never a
+/// reason to fall back to an earlier chronon (the D3 heuristic is retired).
+///
+/// # Errors
+/// `NodeError::Internal` when the calendar holds no record for the chronon.
+pub(crate) fn attestation_local_chronon(
+    calendar: &foretias_core::foretias::Calendar,
+    local_stamp_chronon: u64,
+) -> Result<u64, foretias_core::error::NodeError> {
+    calendar
+        .tick_at(local_stamp_chronon)
+        .map(|_| local_stamp_chronon)
+        .ok_or_else(|| {
+            foretias_core::error::NodeError::Internal(format!(
+                "no local record for the attestation stamp's chronon {local_stamp_chronon}"
+            ))
+        })
+}
+
+/// Record the remote's gated stamp on the local stamp's exact chronon. The
+/// remote's record for its stamp's chronon is fetched through the same
+/// `CommunerdetteLine`, so both enter Calendar as `CleanAuthenticated`.
 async fn record_chronon_attestation(
     worker_id: usize,
     target_tbid: &str,
@@ -548,9 +578,9 @@ async fn record_chronon_attestation(
     ctx: &WorkerContext,
 ) -> AttestationOutcome {
     let remote_chronon = *remote_foretis.inner().chronon_number();
-    // A stamp is its own chronon: the record carrying the key that signed it
-    // has the stamp's chronon number (R9, `ForetisRecord::signing_chronon`).
-    // The calendar rejects the pair unless the numbers match exactly.
+    // A stamp made during chronon k is signed by pen k, whose public key is in
+    // record k (`ForetisRecord::signing_chronon`). The calendar rejects the
+    // pair unless the numbers match exactly.
     let attester_tick_number = remote_foretis.inner().signing_chronon();
     let attester_tick = match line.get_chronon(attester_tick_number).await {
         Ok(tick) => tick,
@@ -570,28 +600,16 @@ async fn record_chronon_attestation(
     // Short critical section: never held across `.await`.
     let result = {
         let mut calendar = ctx.calendar_lookup.write();
-        let local_chronon = calendar
-            .ticks()
-            .iter()
-            .rev()
-            .map(|t| *t.chronon_number())
-            .find(|&n| n <= local_stamp_chronon);
-        local_chronon
-            .ok_or_else(|| {
-                foretias_core::error::NodeError::Internal(
-                    "no local tick at or before the attestation stamp".into(),
+        attestation_local_chronon(&calendar, local_stamp_chronon).and_then(|local_chronon| {
+            calendar
+                .record_external_attestation(
+                    local_chronon,
+                    remote_foretis,
+                    &attester_tick,
+                    received_at_ns,
                 )
-            })
-            .and_then(|local_chronon| {
-                calendar
-                    .record_external_attestation(
-                        local_chronon,
-                        remote_foretis,
-                        &attester_tick,
-                        received_at_ns,
-                    )
-                    .map(|()| local_chronon)
-            })
+                .map(|()| local_chronon)
+        })
     };
     match result {
         Ok(local_chronon) => {
@@ -668,7 +686,15 @@ async fn handle_do_epoch_attestation(worker_id: usize, target_tbid: &str, ctx: &
     };
 
     // ── Step 5: Transmit ────────────────────────────────────────────────
-    transmit_epoch_attestation(worker_id, target_tbid, &line, stamped, calendar_signature).await;
+    transmit_epoch_attestation(
+        worker_id,
+        target_tbid,
+        &line,
+        stamped,
+        calendar_signature,
+        ctx.attestation.next_echo_seq(),
+    )
+    .await;
 }
 
 async fn get_target_latest_epoch(
@@ -734,9 +760,10 @@ async fn transmit_epoch_attestation(
     line: &crate::communerd::CommunerdetteLine,
     stamped: foretias_core::foretias::tick::StampedForetis,
     _calendar_signature: foretias_core::foretias::types::SignatureBytes,
+    echo_seq: u64,
 ) {
     let foretis_bytes = stamped.foretis().sig_input_bytes();
-    let echo = format!("epoch-attest-{}", *stamped.foretis().chronon_number());
+    let echo = attestation_echo("epoch-attest", target_tbid, echo_seq);
     match line.stamp(foretis_bytes, echo).await {
         Ok(remote_foretis) => {
             info!(

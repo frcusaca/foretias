@@ -2381,6 +2381,9 @@ mod tests {
             let params = serde_json::json!({
                 "content": hex::encode(format!("item-{i}").as_bytes()),
             });
+            // Grows the chain by one clock chronon per stamp: under B1 stamps
+            // alone never add records (CHRONON_SYNCHRONICITY_SPEC §8.2).
+            server.chronomatter().daemon_tick().expect("tick");
             handle_stamp(&server, params);
         }
 
@@ -2424,6 +2427,9 @@ mod tests {
             let params = serde_json::json!({
                 "content": hex::encode(format!("item-{i}").as_bytes()),
             });
+            // Grows the chain by one clock chronon per stamp: under B1 stamps
+            // alone never add records (CHRONON_SYNCHRONICITY_SPEC §8.2).
+            server.chronomatter().daemon_tick().expect("tick");
             handle_stamp(&server, params);
         }
 
@@ -2448,6 +2454,9 @@ mod tests {
             let params = serde_json::json!({
                 "content": hex::encode(format!("item-{i}").as_bytes()),
             });
+            // Grows the chain by one clock chronon per stamp: under B1 stamps
+            // alone never add records (CHRONON_SYNCHRONICITY_SPEC §8.2).
+            server.chronomatter().daemon_tick().expect("tick");
             handle_stamp(&server, params);
         }
 
@@ -3091,7 +3100,10 @@ mod tests {
             let params = serde_json::json!({"content": hex::encode(format!("peer-{i}"))});
             let resp = handle_stamp(&server, params);
             let result = resp.result.expect("stamp succeeds");
-            assert_eq!(result["foretis"]["chronon_number"], 2, "stamp {i} in chronon 2");
+            assert_eq!(
+                result["foretis"]["chronon_number"], 2,
+                "stamp {i} in chronon 2"
+            );
         }
         assert_eq!(tick_count(), before);
         assert_eq!(server.chronomatter().current_tick(), 2);
@@ -3113,7 +3125,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(server.calendar().latest(), Some(4), "four clock chronons only");
+        assert_eq!(
+            server.calendar().latest(),
+            Some(4),
+            "four clock chronons only"
+        );
         assert_eq!(attestation_due_points(&server), 2);
     }
 
@@ -3457,6 +3473,9 @@ mod tests {
     async fn handle_get_calendar_slice_latest_returns_newest_records() {
         let server = make_server();
         for i in 0..4u8 {
+            // Grows the chain by one clock chronon per stamp: under B1 stamps
+            // alone never add records (CHRONON_SYNCHRONICITY_SPEC §8.2).
+            server.chronomatter().daemon_tick().expect("tick");
             handle_stamp(&server, serde_json::json!({"content": hex::encode([i])}));
         }
         let newest = server.current_tick();

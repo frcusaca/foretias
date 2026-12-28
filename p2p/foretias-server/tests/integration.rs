@@ -198,9 +198,23 @@ fn test_stamp_and_verify_e2e() {
     let stamp2_json: Value = serde_json::from_str(stamp2_output.trim()).unwrap();
     let foretis2 = stamp2_json.get("foretis").unwrap();
 
+    // F4/F5 as restated by CHRONON_SYNCHRONICITY_SPEC §8.3 item 6. Human
+    // definition (2026-12-28): "Between clock ticks, every single event is
+    // signed to that chronon." Two stamps give different foretis; the chronon
+    // is non-decreasing and equal when both land in the same chronon (the
+    // default 60 s chronon makes that the normal case here).
     let tick1 = foretis.get("chronon_number").unwrap().as_u64().unwrap();
     let tick2 = foretis2.get("chronon_number").unwrap().as_u64().unwrap();
-    assert_eq!(tick2, tick1 + 1, "Second tick should be tick1 + 1");
+    assert!(
+        tick2 == tick1 || tick2 == tick1 + 1,
+        "second stamp's chronon {tick2} must be {tick1} or the next one"
+    );
+    assert_ne!(foretis, foretis2, "two stamps give different foretis");
+    assert_ne!(
+        stamp_json.get("signature"),
+        stamp2_json.get("signature"),
+        "two stamps give different signatures"
+    );
 
     let _ = server.kill();
     let _ = server.wait();

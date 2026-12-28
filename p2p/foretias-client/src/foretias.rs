@@ -593,7 +593,11 @@ impl Foretias {
     }
 
     fn create_standalone_state(_tbn: &str) -> Result<StandaloneState, ForetiasError> {
-        let chronon_ns = 60_000_000_000u64;
+        // A standalone client runs no clock daemon, so its chronons cannot
+        // close by time. It declares the Serialized source (one chronon per
+        // stamp, `chronon_ns == 0`; CHRONON_SYNCHRONICITY_SPEC §4.1) rather than
+        // an oscillator whose first chronon would never end (C-3, C-4).
+        let chronon_ns = 0u64;
         let calendar = Arc::new(Calendar::new(Tbid::default(), ""));
         let crypto = Arc::from(crypto_server::new_software(ForetiasCurve::Ed25519)?);
         let mut cm = Chronomatter::new(

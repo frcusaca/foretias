@@ -71,7 +71,10 @@ async fn concurrent_stamps_between_two_ticks_share_one_chronon() {
 
     let total_stamps = tasks * stamps_per_task;
     assert_eq!(chronons.len() as u64, total_stamps);
-    assert!(chronons.iter().all(|&c| c == 1), "every stamp is in chronon 1");
+    assert!(
+        chronons.iter().all(|&c| c == 1),
+        "every stamp is in chronon 1"
+    );
     assert_eq!(cm.current_tick(), 1, "stamps never advance the chronon");
 
     cm.daemon_tick().expect("tick 2");

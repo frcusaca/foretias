@@ -3,12 +3,13 @@
 //! Calendar decides locally when to attest ("Initiation is local"): every
 //! `MutualAttestConfig.every_n_chronons` clock chronons it picks one remote
 //! TBID and enqueues `CalendarTask::DoChrononAttestation`. Clock chronons are
-//! counted rather than tested by chronon number, because stamps mint chronons
-//! too (R9) and leave gaps between clock chronon numbers. Stamp-minted
-//! chronons are never counted: each attestation stamps locally and on its
-//! target, so counting them would make attestations schedule attestations
-//! (Stream I: a 10-peer swarm ran at ~35 chronons/s on a 1 s chronon). This
-//! module holds
+//! counted (`TickObserver::on_clock_chronon`, D10). Under B1
+//! (CHRONON_SYNCHRONICITY_SPEC §8.2) an oscillator family's stamps never mint
+//! chronons, so every recorded chronon is a clock chronon; a serialized family
+//! has no clock and schedules nothing. Before B1 stamps minted chronons and
+//! counting them made attestations schedule attestations (Stream I: a 10-peer
+//! swarm ran at ~35 chronons/s on a 1 s chronon); the clock-only count keeps
+//! that impossible. This module holds
 //! the pure scheduling decision and its bookkeeping so it can be unit-tested
 //! without a network; the task handler lives in `task_queue`.
 //!
@@ -91,6 +92,8 @@ pub struct AttestationScheduler {
     completed: AtomicU64,
     recorded: AtomicU64,
     failed: AtomicU64,
+    /// Attempt counter that makes each attestation's echo unique (spec §8.2 item 6).
+    echo_seq: AtomicU64,
 }
 
 impl Default for AttestationScheduler {
@@ -115,7 +118,13 @@ impl AttestationScheduler {
             completed: AtomicU64::new(0),
             recorded: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            echo_seq: AtomicU64::new(0),
         }
+    }
+
+    /// Next attempt number for an attestation echo (1, 2, …).
+    pub(crate) fn next_echo_seq(&self) -> u64 {
+        self.echo_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     /// Set the attestation period in chronons (0 disables).

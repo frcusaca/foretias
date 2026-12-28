@@ -33,9 +33,17 @@ enum Commands {
         /// Listen address (e.g., "127.0.0.1:4001")
         #[arg(short, long, default_value = "127.0.0.1:4001")]
         addr: String,
-        /// Chronon period in nanoseconds
+        /// Chronon length in nanoseconds (oscillator source). A chronon is the
+        /// smallest unit of time this family vouches for: every stamp made during a
+        /// chronon carries that chronon's number and is signed by its key, which is
+        /// cryptographically disabled when the chronon ends. Stamps never start a
+        /// new chronon; only this clock does. 0 means --serialized.
         #[arg(short, long, default_value_t = 60_000_000_000)]
         chronon_ns: u64,
+        /// Serialized source: no clock; every stamp starts its own chronon
+        /// (equivalent to --chronon-ns 0). Intended for local loggers and tests.
+        #[arg(long, conflicts_with = "chronon_ns")]
+        serialized: bool,
         /// Persist calendar to this directory (saved as <dir>/<TBID_HEX>.json). With
         /// --start-dormant it is instead the saved calendar FILE to load.
         #[arg(long)]
@@ -312,6 +320,9 @@ fn client_echo() -> String {
 struct ServeConfig {
     addr: String,
     chronon_ns: u64,
+    /// `--serialized`: one chronon per stamp (forces `chronon_ns = 0`).
+    #[builder(default)]
+    serialized: bool,
     persist_path: Option<String>,
     #[builder(default)]
     start_dormant: bool,
@@ -381,7 +392,9 @@ fn build_time_family_config(
     } else {
         config.addr.clone()
     };
-    let chronon_ns = if config.chronon_ns == 60_000_000_000 {
+    let chronon_ns = if config.serialized {
+        0
+    } else if config.chronon_ns == 60_000_000_000 {
         cfg.chronon_ns.unwrap_or(config.chronon_ns)
     } else {
         config.chronon_ns
@@ -559,8 +572,13 @@ fn print_server_status(
     );
     if config.start_dormant {
         println!("  Mode   : dormant (verify-only)");
+    } else if chronon_ns == 0 {
+        println!("  Chronon: serialized (every stamp starts its own chronon)");
     } else {
-        println!("  Chronon: {}", humanize_nanoseconds(chronon_ns));
+        println!(
+            "  Chronon: {} (oscillator: stamps share the open chronon)",
+            humanize_nanoseconds(chronon_ns)
+        );
     }
     if server.communerd().is_some() {
         if let Some(ma) = p2p_listen_addr {
@@ -1026,6 +1044,7 @@ async fn cmd_serve_main(cmd: Commands) -> Result<(), Box<dyn std::error::Error>>
     let Commands::Serve {
         addr,
         chronon_ns,
+        serialized,
         persist_path,
         start_dormant,
         peer,
@@ -1045,6 +1064,7 @@ async fn cmd_serve_main(cmd: Commands) -> Result<(), Box<dyn std::error::Error>>
     cmd_serve(ServeConfig {
         addr,
         chronon_ns,
+        serialized,
         persist_path,
         start_dormant,
         peers: peer,
@@ -1196,11 +1216,13 @@ mod tests {
         crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519).expect("crypto")
     }
 
-    /// A real server's calendar snapshot after `stamps` stamps.
+    /// A real server's calendar snapshot after `stamps` stamps, each in its
+    /// own clock chronon (under B1 stamps alone never add chronon records).
     fn stamped_server(stamps: usize) -> (TimeFamilyServer, Vec<StampedForetis>) {
         let server = TimeFamilyServer::new("127.0.0.1:0", 1_000_000_000).expect("server");
         let stamped = (0..stamps)
             .map(|i| {
+                server.chronomatter().daemon_tick().expect("tick");
                 server
                     .chronomatter()
                     .stamp(format!("m{i}").into_bytes(), format!("e{i}"))
@@ -1227,7 +1249,7 @@ mod tests {
     }
 
     /// Local calendar with one attestation from a real remote stamp, whose
-    /// attester tick is the remote's record for the stamp's own chronon.
+    /// attester tick is the remote's record for the stamp's chronon.
     fn calendar_with_attestation() -> (CoreCalendar, StampedForetis, ChrononRecord) {
         let (local, _) = stamped_server(2);
         let (remote, stamps) = stamped_server(1);
@@ -1303,9 +1325,9 @@ mod tests {
         );
     }
 
-    /// Evidence for R9/D3: a stamp at chronon N is signed by the key of the
-    /// remote's tick record N, so an attestation stored with tick N-1 (the D3
-    /// heuristic) cannot verify offline.
+    /// Evidence for R9/D3 (still true under B1): a stamp at chronon N is
+    /// signed by pen N, whose key is in the remote's record N, so an
+    /// attestation stored with record N-1 cannot verify offline.
     #[test]
     fn inspect_rejects_previous_tick_key() {
         let (local, _) = stamped_server(1);

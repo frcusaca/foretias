@@ -22,8 +22,11 @@
 //! every `every_n_chronons` clock chronons, see `calendar::attestation` — but
 //! *executed* on the task queue, bounded by an in-flight cap that skips rather
 //! than queues, so it can never delay priorities 1–2. Only clock chronons
-//! (`TickObserver::on_clock_chronon`) count: a stamp mints a chronon too (R9),
-//! and counting those would let attestation stamps schedule more attestations.
+//! (`TickObserver::on_clock_chronon`, D10) count. Under B1
+//! (CHRONON_SYNCHRONICITY_SPEC §8.2) an oscillator family's stamps never mint
+//! chronons, so the distinction only matters for a serialized family (every
+//! stamp mints one and there is no clock); counting stamp-minted chronons
+//! would let attestation stamps schedule more attestations.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -656,8 +659,10 @@ mod tests {
 
     #[tokio::test]
     async fn attestation_counts_clock_chronons_despite_stamp_minted_gaps() {
-        // Stamps mint chronons (R9): here the clock produced the odd chronons
-        // and stamps the even ones. Only the four clock chronons count.
+        // Chronons recorded without the clock hook (a serialized family's
+        // stamp-minted chronons, or pre-B1 per-stamp chronons) never count:
+        // here the clock produced the odd chronons. Only the four clock
+        // chronons count (D10).
         let own = Tbid::from_raw([0x12; 96]);
         let cal = Calendar::new(own, "attest-gaps");
         cal.start_task_queue();

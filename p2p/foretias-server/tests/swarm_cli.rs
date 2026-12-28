@@ -422,12 +422,26 @@ fn chronon_split(calendar: &Path) -> ChrononSplit {
         .collect();
     let counts: Vec<u64> = ticks
         .iter()
-        .map(|t| t["chronon_stamp_count"].as_u64().expect("chronon_stamp_count"))
+        .map(|t| {
+            t["chronon_stamp_count"]
+                .as_u64()
+                .expect("chronon_stamp_count")
+        })
         .collect();
     let attestation_echoes: Vec<String> = ticks
         .iter()
-        .flat_map(|t| t["external_attestations"].as_array().cloned().unwrap_or_default())
-        .map(|a| a["foretis"]["echo"].as_str().unwrap_or_default().to_string())
+        .flat_map(|t| {
+            t["external_attestations"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .map(|a| {
+            a["foretis"]["echo"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string()
+        })
         .collect();
     ChrononSplit {
         chain_len: numbers.len() as u64,
@@ -650,7 +664,11 @@ fn swarm_calendars_record_external_attestations() {
     std::fs::create_dir_all(&burst_dir).expect("burst dir");
     let rpc0 = swarm.peers[0].rpc_addr();
     for i in 0..BURST {
-        stamp(&rpc0, &format!("burst-{i}"), &burst_dir.join(format!("s{i}.json")));
+        stamp(
+            &rpc0,
+            &format!("burst-{i}"),
+            &burst_dir.join(format!("s{i}.json")),
+        );
     }
     std::thread::sleep(Duration::from_nanos(CHRONON_NS * CHRONONS));
     // Shutdown persists each calendar (R6) so inspect-attestations can read it.
@@ -685,7 +703,11 @@ fn swarm_calendars_record_external_attestations() {
             split.max_stamps_per_chronon,
             split.attestations
         );
-        assert!(split.contiguous, "peer {}: chronon numbers have gaps", p.idx);
+        assert!(
+            split.contiguous,
+            "peer {}: chronon numbers have gaps",
+            p.idx
+        );
         assert!(
             split.chain_len <= elapsed_chronons + 1,
             "peer {}: chain {} exceeds clock chronons {elapsed_chronons} + 1: stamps mint chronons",

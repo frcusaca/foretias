@@ -30,8 +30,11 @@ pub struct ChrononRecord {
     /// Cryptographic nonce (16 bytes) used in the auto-attestation blob for this chronon pair.
     /// This prevents replay attacks by ensuring each blob is unique even if the chronon data repeats.
     pub(crate) aa_nonce: FTByteArray<16>,
-    /// Number of user-initiated stamps during this chronon (excluding auto-attestation itself,
-    /// but including mutual attestations). Persisted for blob reconstruction during verify_pair.
+    /// Number of stamps signed by the previous chronon's pen (excluding auto-attestation itself,
+    /// but including mutual attestations): record `k + 1` commits pen `k`'s count, inside the
+    /// blob pen `k` signs as its last act (B1, CHRONON_SYNCHRONICITY_SPEC §8.2 item 3). Always 0
+    /// for genesis. Records made before B1 counted the stamp that minted them. Persisted for
+    /// blob reconstruction during verify_pair.
     #[builder(default)]
     pub(crate) chronon_stamp_count: u64,
     /// External attestations from other Time Families.
@@ -234,9 +237,9 @@ impl ForetisRecord {
 
     /// Chronon whose `ChrononRecord` holds the key that signed this stamp.
     ///
-    /// A stamp is its own chronon: `Chronomatter::stamp` advances to chronon `k`,
-    /// generates `k`'s key, signs the stamp with it and emits record `k` (whose
-    /// `chronon_stamp_count` includes the stamp). So the producing record is
+    /// A stamp made during chronon `k` is signed by pen `k`, whose public key
+    /// is in record `k`; record `k + 1` commits pen `k`'s stamp count
+    /// (CHRONON_SYNCHRONICITY_SPEC §8.2 item 4). So the producing record is
     /// exactly `k` — never `k - 1`. Fetch it by this number and reject any
     /// record whose `chronon_number` differs.
     pub fn signing_chronon(&self) -> u64 {
@@ -350,6 +353,7 @@ pub trait CalendarLookup: Send + Sync {
 ///
 /// The `ForetisRecord` payload is signature-free. The `signature_bytes` and `signature_algorithm`
 /// are stored in the `UnverifiedSignatureEnvelope` / `CleanAuthenticated` wrappers.
+#[derive(Clone)]
 pub struct StampedForetis {
     pub(crate) foretis: ForetisRecord,
     pub(crate) signature_bytes: Vec<u8>,
@@ -443,8 +447,10 @@ pub fn verify(
 ///
 /// Returns the signed blob and the 16-byte nonce for storage in ChrononRecord.
 /// The nonce ensures each blob is unique, preventing replay attacks.
-/// `chronon_stamp_count` counts user-initiated stamps during tick B (excluding auto-attestation itself,
-/// but including mutual attestations). This is knowable only to the Chronomatter that produced the tick.
+/// `chronon_stamp_count` counts the stamps signed by the pen of tick A (excluding auto-attestation
+/// itself, but including mutual attestations); A's forward signature over this blob is A's pen's
+/// last signature, so the pen commits how many stamps it made (not which ones). This is knowable
+/// only to the Chronomatter that produced the tick.
 pub fn auto_attestation_blob_with_count(
     tbid: &str,
     a_tick: u64,
@@ -1543,13 +1549,20 @@ mod tests {
 
         let records = capture.0.lock().clone();
         let numbers: Vec<u64> = records.iter().map(|r| r.chronon_number).collect();
-        assert_eq!(numbers, vec![1, 2, 3], "a stamp never adds a chronon record");
+        assert_eq!(
+            numbers,
+            vec![1, 2, 3],
+            "a stamp never adds a chronon record"
+        );
         let k = stamped.foretis.signing_chronon();
         assert_eq!(k, 2);
         let own = &records[1];
         assert_eq!(own.chronon_number, k);
         assert_eq!(own.chronon_stamp_count, 0);
-        assert_eq!(records[2].chronon_stamp_count, 1, "record k+1 commits pen k's count");
+        assert_eq!(
+            records[2].chronon_stamp_count, 1,
+            "record k+1 commits pen k's count"
+        );
         assert!(stamp_verifies_under(
             &*server,
             &stamped.foretis,

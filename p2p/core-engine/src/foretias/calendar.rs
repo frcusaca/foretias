@@ -276,8 +276,8 @@ impl Calendar {
     /// Both inputs must have passed the Take 3 inbound gate (hence the
     /// `CleanAuthenticated` types): `attester_foretis` is the remote TBID's
     /// stamp and `attester_tick` is the remote's chronon record whose key
-    /// signed it. A stamp is its own chronon (it produces that chronon's
-    /// record), so the tick's number must equal
+    /// signed it. A stamp made during chronon k is signed by pen k, whose
+    /// public key is in record k, so the tick's number must equal
     /// `ForetisRecord::signing_chronon()` exactly.
     ///
     /// # Errors
@@ -957,9 +957,9 @@ mod tests {
 
     #[test]
     fn record_external_attestation_rejects_tick_before_stamp() {
-        // R9: a stamp at chronon k is signed by chronon k's key, and record k
-        // exists (the stamp produced it). Chronon k-1's record did not sign
-        // it and is not evidence for it.
+        // A stamp at chronon k is signed by pen k, whose key is in record k
+        // (record k exists before any stamp of chronon k is signed). Chronon
+        // k-1's record did not sign it and is not evidence for it.
         let mut cal = local_calendar();
         let remote = Tbid::from_raw([0x22; 96]);
         let result = cal.record_external_attestation(

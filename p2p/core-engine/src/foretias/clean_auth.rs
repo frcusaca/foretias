@@ -1425,11 +1425,12 @@ mod genesis_gate_tests {
 
     #[test]
     fn honest_stamp_genesis_authenticates() {
-        // A stamp as the first event makes the genesis with chronon_stamp_count 1,
-        // which is inside the signed auto-attestation blob.
+        // A stamp as the first event opens genesis through the tick path and is
+        // then signed by pen 1 (B1, CHRONON_SYNCHRONICITY_SPEC §8.2 item 1), so
+        // the genesis record commits no stamp; record 2 would commit pen 1's.
         let records = produce(true, 0);
         assert_eq!(records.len(), 1);
-        assert_eq!(records[0].chronon_stamp_count, 1);
+        assert_eq!(records[0].chronon_stamp_count, 0);
         gate(records[0].clone()).expect("stamp-made genesis must authenticate");
     }
 

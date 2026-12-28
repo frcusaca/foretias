@@ -8,9 +8,10 @@ use crate::foretias::tick::{ChrononRecord, ForetisRecord};
 use crate::foretias::types::{Message, TickNumber};
 
 pub trait TickObserver: Send + Sync {
-    /// Called for every chronon record Chronomatter produces, whether the
-    /// clock (daemon tick) or a stamp (R9: a stamp mints its own chronon)
-    /// produced it.
+    /// Called for every chronon record Chronomatter produces: by the clock
+    /// (daemon tick), by the first stamp when no chronon is open yet
+    /// (genesis), or by a stamp of a serialized family (one chronon per
+    /// stamp). Stamps of an oscillator family never produce records (B1).
     fn on_tick_advance(
         &self,
         chronon_number: TickNumber,
@@ -19,7 +20,7 @@ pub trait TickObserver: Send + Sync {
     );
 
     /// Called after [`Self::on_tick_advance`] for a chronon produced by the
-    /// clock (Chronomatter's daemon tick), never for one minted by a stamp.
+    /// clock (Chronomatter's daemon tick), never for one opened by a stamp.
     ///
     /// Periodic work defined in chronons of wall-clock time — mutual
     /// attestation every `every_n_chronons` — belongs here. Counting
