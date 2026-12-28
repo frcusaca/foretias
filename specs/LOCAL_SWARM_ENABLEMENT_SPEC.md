@@ -200,3 +200,13 @@ last-writer-wins redesign (record as a finding if observed), bindings.
     lets a provider hit be resolved without knowing the TBID in advance.
 - **D9 — Kademlia forced to server mode; registration retries never stop (capped 30 s backoff, re-publish 60 s,
   lookup 15 s) (Stream A).**
+- **D10 — Attestation counts clock chronons only (Stream I, interim option A; option B pending human).**
+  Today `Chronomatter::stamp` mints a chronon per stamp (a stamp is its own chronon, R9). Counting every recorded
+  chronon toward `every_n_chronons` (R4) created a feedback loop: each attestation's local and remote stamps
+  minted chronons that scheduled further attestations (~35 chronons/s at a 1 s chronon in a 10-peer run).
+  Resolution (A): R4's "every `every_n_chronons` ticks" means **clock (daemon) chronons**; Calendar schedules
+  from `TickObserver::on_clock_chronon`, never from stamp-minted chronons. Stamp semantics unchanged.
+  Still open: a remote peer can grow a family's chain by sending `stamp` requests (FORETIAS_2_P2P_5
+  "tick-rate exhaustion"). Option (B), timer-driven chronons with many stamps per pen (FORETIAS_2_P2P_2 §7
+  @human note), conflicts with older per-stamp tests and R9; recommended to land with the CNSA 2.0 record
+  format v2 (Merkle-batched stamps), which already has that shape. Human decision pending.
