@@ -14,9 +14,12 @@
 //!
 //! Requester-scoped requests are therefore accepted only over libp2p.
 
+use std::net::IpAddr;
+
 use foretias_core::foretias::types::Tbid;
 
 use crate::communerd::Communerd;
+use crate::server::rate_limit::StampSource;
 
 /// Who sent a request, as far as its transport authenticated them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,9 +28,10 @@ pub enum RequestOrigin {
     /// libp2p request-response; the `PeerId` was authenticated by libp2p-noise.
     Libp2pPeer(libp2p::PeerId),
     /// PtP Noise_XX TCP: encrypted, but the remote static key is bound to no TBID.
-    NoisePtp,
-    /// HTTP JSON-RPC: unauthenticated.
-    Http,
+    /// Carries the remote IP address when the socket reported one.
+    NoisePtp(Option<IpAddr>),
+    /// HTTP JSON-RPC: unauthenticated. Carries the remote IP address when known.
+    Http(Option<IpAddr>),
 }
 
 /// Why a requester-scoped request was refused (§5.4 step 1).
@@ -54,8 +58,20 @@ impl RequestOrigin {
     pub fn transport_name(&self) -> &'static str {
         match self {
             RequestOrigin::Libp2pPeer(_) => "libp2p",
-            RequestOrigin::NoisePtp => "PtP Noise",
-            RequestOrigin::Http => "HTTP",
+            RequestOrigin::NoisePtp(_) => "PtP Noise",
+            RequestOrigin::Http(_) => "HTTP",
+        }
+    }
+
+    /// Rate-limit source of a stamp request (`rate_limit` RL-1): the libp2p
+    /// `PeerId`, else the remote IP address (loopback clients share one bucket).
+    #[must_use]
+    pub fn stamp_source(&self) -> StampSource {
+        match self {
+            RequestOrigin::Libp2pPeer(peer) => StampSource::from_parts(Some(*peer), None),
+            RequestOrigin::NoisePtp(ip) | RequestOrigin::Http(ip) => {
+                StampSource::from_parts(None, *ip)
+            }
         }
     }
 
@@ -77,7 +93,7 @@ impl RequestOrigin {
     ) -> Result<(), RequesterBindingError> {
         let peer = match self {
             RequestOrigin::Libp2pPeer(peer) => peer,
-            RequestOrigin::NoisePtp | RequestOrigin::Http => {
+            RequestOrigin::NoisePtp(_) | RequestOrigin::Http(_) => {
                 return Err(RequesterBindingError::UnauthenticatedTransport(
                     self.transport_name(),
                 ));
@@ -158,7 +174,7 @@ mod tests {
     fn transports_without_an_authenticated_tbid_are_rejected() {
         let peer = libp2p::PeerId::random();
         let com = communerd_with(&tbid(1), &peer);
-        for origin in [RequestOrigin::NoisePtp, RequestOrigin::Http] {
+        for origin in [RequestOrigin::NoisePtp(None), RequestOrigin::Http(None)] {
             assert!(matches!(
                 origin.bind_requester(&tbid(1), Some(&com)),
                 Err(RequesterBindingError::UnauthenticatedTransport(_))

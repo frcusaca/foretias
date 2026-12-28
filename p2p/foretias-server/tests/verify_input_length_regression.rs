@@ -30,6 +30,7 @@ fn stamp(server: &TimeFamilyServer, content: &[u8]) -> Value {
     let resp = handle_stamp(
         server,
         json!({ "content": hex::encode(content), "echo": "t" }),
+        &foretias_server::server::RequestOrigin::Http(None),
     );
     resp.result
         .expect("stamp succeeds")

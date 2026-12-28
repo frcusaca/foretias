@@ -34,6 +34,9 @@ pub struct JsonRpcResponse {
 pub struct JsonRpcError {
     pub code: i32,
     pub message: String,
+    /// Optional structured detail (e.g. `retry_after_ms` for [`RATE_LIMITED`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 pub const PARSE_ERROR: i32 = -32700;
@@ -45,6 +48,11 @@ pub const DORMANT_ERROR: i32 = -32001;
 /// A requester-scoped request whose claimed TBID is not bound to the
 /// authenticated connection (`COMBINED_GROUP4_SPEC.md` §5.4 step 1).
 pub const REQUESTER_NOT_BOUND: i32 = -32002;
+/// A stamp refused by the inbound rate limit; `data.retry_after_ms` says when
+/// to retry (`CHRONON_SYNCHRONICITY_SPEC.md` §8.6 RL-4).
+pub const RATE_LIMITED: i32 = -32005;
+/// A serialized family refusing a stamp from a remote source (spec §O Q5 default).
+pub const REMOTE_STAMP_REFUSED: i32 = -32006;
 
 impl JsonRpcResponse {
     pub fn success(id: Option<Value>, result: Value) -> Self {
@@ -64,6 +72,7 @@ impl JsonRpcResponse {
             error: Some(JsonRpcError {
                 code,
                 message: message.into(),
+                data: None,
             }),
             id,
             dormant: false,
@@ -87,6 +96,7 @@ impl JsonRpcResponse {
             error: Some(JsonRpcError {
                 code,
                 message: message.into(),
+                data: None,
             }),
             id,
             dormant: true,

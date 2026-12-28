@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::routing::post;
 use axum::Json;
 use tokio::net::TcpListener;
@@ -42,9 +42,11 @@ impl TickObserver for NoOpObserver {
 pub mod config;
 pub mod handlers;
 pub mod jsonrpc;
+pub mod rate_limit;
 pub mod request_origin;
 
 pub use config::ForetiasServerConfig;
+pub use rate_limit::{StampRateLimitConfig, StampRateLimiter};
 pub use request_origin::{RequestOrigin, RequesterBindingError};
 
 /// Maximum number of foreign TBIDs this node mirrors.
@@ -77,6 +79,18 @@ pub struct TimeFamilyServer {
     metrics: Arc<NodeMetrics>,
     noise_static_priv: Zeroizing<[u8; 32]>,
     noise_static_pub: [u8; 32],
+    /// Inbound stamp rate limit (spec §8.6), checked before Chronomatter.
+    stamp_limiter: StampRateLimiter,
+}
+
+/// Limiter with default limits for a family whose chronons advance by `cm`'s source.
+fn default_stamp_limiter(cm: &Chronomatter) -> StampRateLimiter {
+    StampRateLimiter::new(
+        StampRateLimitConfig::default(),
+        cm.source(),
+        cm.chronon_ns(),
+        Arc::new(foretias_core::clock::SystemClock),
+    )
 }
 
 impl TimeFamilyServer {
@@ -131,6 +145,7 @@ impl TimeFamilyServer {
 
         let mirror_dir = mirror_store_dir(persist_path.as_deref(), &tbid);
 
+        let stamp_limiter = default_stamp_limiter(&cm);
         Ok(Self {
             chronomatter: Arc::new(cm),
             calendar,
@@ -142,6 +157,7 @@ impl TimeFamilyServer {
             metrics,
             noise_static_priv,
             noise_static_pub: pub_key.bytes,
+            stamp_limiter,
         })
     }
 
@@ -182,6 +198,7 @@ impl TimeFamilyServer {
         };
         let mirror_dir = mirror_store_dir(persist_dir, &cm.tbid());
 
+        let stamp_limiter = default_stamp_limiter(&cm);
         Ok(Self {
             chronomatter: Arc::new(cm),
             calendar,
@@ -193,7 +210,25 @@ impl TimeFamilyServer {
             metrics,
             noise_static_priv,
             noise_static_pub: pub_key.bytes,
+            stamp_limiter,
         })
+    }
+
+    /// Replace the inbound stamp limits (`--stamp-rate`, `--stamp-burst`, …).
+    #[must_use]
+    pub fn with_stamp_rate_limit(mut self, config: StampRateLimitConfig) -> Self {
+        self.stamp_limiter = StampRateLimiter::new(
+            config,
+            self.chronomatter.source(),
+            self.chronomatter.chronon_ns(),
+            Arc::new(foretias_core::clock::SystemClock),
+        );
+        self
+    }
+
+    /// The inbound stamp limiter (RL-1..RL-6).
+    pub fn stamp_limiter(&self) -> &StampRateLimiter {
+        &self.stamp_limiter
     }
 
     pub fn with_communerd(mut self, config: CommunerdConfig) -> Self {
@@ -410,7 +445,8 @@ impl TimeFamilyServer {
                 }
             };
             tracing::info!("TimeFamilyServer HTTP listening on {}", http_addr);
-            if let Err(e) = axum::serve(listener, app).await {
+            let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+            if let Err(e) = axum::serve(listener, service).await {
                 tracing::error!("HTTP server error: {}", e);
             }
         }))
@@ -449,9 +485,10 @@ impl CommunerdRpcHandler for TimeFamilyServer {
 
 async fn jsonrpc_handler(
     State(server): State<Arc<TimeFamilyServer>>,
+    ConnectInfo(peer): ConnectInfo<std::net::SocketAddr>,
     Json(req): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
-    let resp = process_request_from_value(&server, req, RequestOrigin::Http)
+    let resp = process_request_from_value(&server, req, RequestOrigin::Http(Some(peer.ip())))
         .await
         .unwrap_or_else(|e| {
             jsonrpc::JsonRpcResponse::error(None, jsonrpc::INTERNAL_ERROR, e.to_string())
@@ -479,6 +516,7 @@ async fn handle_connection(
             return Err(NodeError::Internal("noise handshake failed".into()));
         }
     };
+    let peer_ip = stream.peer_addr().ok().map(|a| a.ip());
     let peer_addr = stream.peer_addr().ok().map(|a| a.to_string());
     tracing::info!(component = "server", tbid = %server.tbid().to_hex(), peer = %peer_addr.as_deref().unwrap_or("unknown"), "noise handshake: success");
 
@@ -523,7 +561,8 @@ async fn handle_connection(
             break;
         }
 
-        let response = match process_request(&server, &line, RequestOrigin::NoisePtp).await {
+        let response = match process_request(&server, &line, RequestOrigin::NoisePtp(peer_ip)).await
+        {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!("request processing error: {}", e);
@@ -625,8 +664,8 @@ pub(crate) async fn process_request_from_value(
         "ping" => Ok(handlers::handle_ping(server, params)),
         "channel_bind_challenge" => Ok(handlers::handle_channel_bind_challenge(server, params)),
         "authenticated_ping" => Ok(handlers::handle_authenticated_ping(server, params)),
-        "stamp" => Ok(handlers::handle_stamp(server, params)),
-        "route_stamp" => Ok(handlers::handle_route_stamp(server, params).await),
+        "stamp" => Ok(handlers::handle_stamp(server, params, &origin)),
+        "route_stamp" => Ok(handlers::handle_route_stamp(server, params, &origin).await),
         "verify" => Ok(handlers::handle_verify(server, params).await),
         "status" => Ok(handlers::handle_status(server, params).await),
         "get_calendar_slice" => Ok(handlers::handle_get_calendar_slice(server, params).await),

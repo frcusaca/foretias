@@ -34,7 +34,15 @@ fn resp_error(
     }
 }
 
-pub fn handle_stamp(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse {
+/// `stamp`: sign `content` in the open chronon.
+///
+/// The inbound rate limit (`rate_limit`, spec §8.6) runs before Chronomatter
+/// is called, keyed by what `origin` authenticated about the sender.
+pub fn handle_stamp(
+    server: &TimeFamilyServer,
+    params: Value,
+    origin: &RequestOrigin,
+) -> JsonRpcResponse {
     let id = params.get("id").cloned();
 
     let content_hex = match params.get("content").and_then(|v| v.as_str()) {
@@ -80,6 +88,9 @@ pub fn handle_stamp(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse
     if server.is_dormant() {
         return resp_error(server, id, jsonrpc::DORMANT_ERROR, "node is dormant".into());
     }
+    if let Err(refusal) = server.stamp_limiter().check(origin.stamp_source()) {
+        return stamp_refusal_response(server, id, refusal);
+    }
     match cm.stamp(content, echo) {
         Ok(stamped) => {
             server.metrics().inc(MetricField::StampsTotal);
@@ -101,6 +112,31 @@ pub fn handle_stamp(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse
             id,
             jsonrpc::INTERNAL_ERROR,
             format!("stamp failed: {e}"),
+        ),
+    }
+}
+
+/// JSON-RPC error for a stamp refused before Chronomatter (RL-4, Q5).
+fn stamp_refusal_response(
+    server: &TimeFamilyServer,
+    id: Option<Value>,
+    refusal: crate::server::rate_limit::StampRefusal,
+) -> JsonRpcResponse {
+    use crate::server::rate_limit::StampRefusal;
+    match refusal {
+        StampRefusal::RateLimited { retry_after_ms } => {
+            server.metrics().inc(MetricField::StampsRateLimited);
+            let mut resp = resp_error(server, id, jsonrpc::RATE_LIMITED, refusal.to_string());
+            if let Some(err) = resp.error.as_mut() {
+                err.data = Some(serde_json::json!({ "retry_after_ms": retry_after_ms }));
+            }
+            resp
+        }
+        StampRefusal::RemoteRefused => resp_error(
+            server,
+            id,
+            jsonrpc::REMOTE_STAMP_REFUSED,
+            refusal.to_string(),
         ),
     }
 }
@@ -176,7 +212,11 @@ fn build_route_stamp_response(
     )
 }
 
-pub async fn handle_route_stamp(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse {
+pub async fn handle_route_stamp(
+    server: &TimeFamilyServer,
+    params: Value,
+    origin: &RequestOrigin,
+) -> JsonRpcResponse {
     let id = params.get("id").cloned();
 
     let rps = match parse_route_stamp_params(&params) {
@@ -186,7 +226,7 @@ pub async fn handle_route_stamp(server: &TimeFamilyServer, params: Value) -> Jso
 
     // Self-route: delegate to local stamp handler
     if rps.target_tbid == server.tbid().to_hex() {
-        return handle_stamp(server, params);
+        return handle_stamp(server, params, origin);
     }
 
     let Some(cm) = server.communerd() else {
@@ -2186,6 +2226,10 @@ pub fn handle_get_chronon_chain(server: &TimeFamilyServer, params: Value) -> Jso
 mod tests {
     use super::*;
 
+    /// A loopback application client (its own rate-limit bucket, RL-1).
+    const LOCAL: RequestOrigin =
+        RequestOrigin::Http(Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+
     #[test]
     fn max_content_bytes_is_1gb() {
         assert_eq!(MAX_CONTENT_BYTES, 1_073_741_824);
@@ -2204,7 +2248,7 @@ mod tests {
     fn handle_stamp_missing_content_returns_error() {
         let server = make_server();
         let params = serde_json::json!({});
-        let resp = handle_stamp(&server, params);
+        let resp = handle_stamp(&server, params, &LOCAL);
         assert!(resp.error.is_some());
         assert!(resp.result.is_none());
     }
@@ -2213,7 +2257,7 @@ mod tests {
     fn handle_stamp_invalid_hex_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"content": "not-hex"});
-        let resp = handle_stamp(&server, params);
+        let resp = handle_stamp(&server, params, &LOCAL);
         assert!(resp.error.is_some());
     }
 
@@ -2224,7 +2268,7 @@ mod tests {
             "content": hex::encode(b"hello"),
             "echo": "test-stamp"
         });
-        let resp = handle_stamp(&server, params);
+        let resp = handle_stamp(&server, params, &LOCAL);
         assert!(resp.error.is_none());
         assert!(resp.result.is_some());
         let result = resp.result.unwrap();
@@ -2251,7 +2295,7 @@ mod tests {
         let params = serde_json::json!({
             "content": hex::encode(b""),
         });
-        let resp = handle_stamp(&server, params);
+        let resp = handle_stamp(&server, params, &LOCAL);
         assert!(resp.error.is_none());
     }
 
@@ -2303,7 +2347,7 @@ mod tests {
             "content": hex::encode(b"verify-me"),
             "echo": "verify-test"
         });
-        let stamp_resp = handle_stamp(&server, stamp_params);
+        let stamp_resp = handle_stamp(&server, stamp_params, &LOCAL);
         let stamp_result = stamp_resp.result.unwrap();
         let foretis_json = stamp_result.get("foretis").unwrap().clone();
         let signature_hex = stamp_result
@@ -2342,7 +2386,7 @@ mod tests {
             "content": hex::encode(b"original"),
             "echo": "verify-test"
         });
-        let stamp_resp = handle_stamp(&server, stamp_params);
+        let stamp_resp = handle_stamp(&server, stamp_params, &LOCAL);
         let stamp_result = stamp_resp.result.unwrap();
         let foretis_json = stamp_result.get("foretis").unwrap().clone();
         let signature_hex = stamp_result
@@ -2384,7 +2428,7 @@ mod tests {
             // Grows the chain by one clock chronon per stamp: under B1 stamps
             // alone never add records (CHRONON_SYNCHRONICITY_SPEC §8.2).
             server.chronomatter().daemon_tick().expect("tick");
-            handle_stamp(&server, params);
+            handle_stamp(&server, params, &LOCAL);
         }
 
         let params = serde_json::json!({"cal_chronon_start": 0, "count": 10});
@@ -2430,7 +2474,7 @@ mod tests {
             // Grows the chain by one clock chronon per stamp: under B1 stamps
             // alone never add records (CHRONON_SYNCHRONICITY_SPEC §8.2).
             server.chronomatter().daemon_tick().expect("tick");
-            handle_stamp(&server, params);
+            handle_stamp(&server, params, &LOCAL);
         }
 
         let params = serde_json::json!({});
@@ -2457,7 +2501,7 @@ mod tests {
             // Grows the chain by one clock chronon per stamp: under B1 stamps
             // alone never add records (CHRONON_SYNCHRONICITY_SPEC §8.2).
             server.chronomatter().daemon_tick().expect("tick");
-            handle_stamp(&server, params);
+            handle_stamp(&server, params, &LOCAL);
         }
 
         let params = serde_json::json!({"start": 1, "end": 4});
@@ -2696,7 +2740,7 @@ mod tests {
             "content": hex::encode(b"route-test"),
             "echo": "route-shape-check"
         });
-        let resp = handle_route_stamp(&server, params).await;
+        let resp = handle_route_stamp(&server, params, &LOCAL).await;
         assert!(
             resp.error.is_none(),
             "self-route should succeed: {:?}",
@@ -2885,7 +2929,7 @@ mod tests {
     fn handle_stamp_my_chronon_missing_requester_tbid_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"chronon_number": 1});
-        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http);
+        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http(None));
         let err = resp.error.expect("missing requester_tbid must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -2894,7 +2938,7 @@ mod tests {
     fn handle_stamp_my_chronon_invalid_hex_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"requester_tbid": "zzzz", "chronon_number": 1});
-        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http);
+        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http(None));
         let err = resp.error.expect("invalid hex must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -2903,7 +2947,7 @@ mod tests {
     fn handle_stamp_my_chronon_missing_chronon_number_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"requester_tbid": sample_tbid_hex()});
-        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http);
+        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http(None));
         let err = resp.error.expect("missing chronon_number must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -2912,7 +2956,7 @@ mod tests {
     fn handle_stamp_my_chronon_non_tbid_hex_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"requester_tbid": "abcd", "chronon_number": 1});
-        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http);
+        let resp = handle_stamp_my_chronon(&server, params, &RequestOrigin::Http(None));
         let err = resp.error.expect("a 2-byte requester_tbid is not a TBID");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -2970,7 +3014,7 @@ mod tests {
     async fn stamp_my_chronon_rejects_transports_without_authenticated_tbid() {
         let (server, _owner) = server_with_bound_requester();
         server.calendar().start_task_queue();
-        for origin in [RequestOrigin::NoisePtp, RequestOrigin::Http] {
+        for origin in [RequestOrigin::NoisePtp(None), RequestOrigin::Http(None)] {
             let resp = handle_stamp_my_chronon(&server, chronon_params(), &origin);
             let err = resp
                 .error
@@ -3075,7 +3119,7 @@ mod tests {
         clock_chronon(&server);
         for i in 0..3 {
             let params = serde_json::json!({"content": hex::encode(format!("remote-{i}"))});
-            let resp = handle_stamp(&server, params);
+            let resp = handle_stamp(&server, params, &LOCAL);
             assert!(resp.error.is_none(), "stamp must succeed: {:?}", resp.error);
         }
         assert_eq!(server.calendar().latest(), Some(1));
@@ -3084,6 +3128,105 @@ mod tests {
             1,
             "an incoming stamp request must not schedule an attestation"
         );
+    }
+
+    // ── Phase 2: inbound stamp rate limit (spec §8.6, RL-7) ────────────────
+
+    fn remote_origin(last: u8) -> RequestOrigin {
+        RequestOrigin::NoisePtp(Some(std::net::IpAddr::from([10, 0, 0, last])))
+    }
+
+    fn stamp_from(server: &TimeFamilyServer, i: usize, origin: &RequestOrigin) -> JsonRpcResponse {
+        let params = serde_json::json!({"content": hex::encode(format!("rl-{i}"))});
+        handle_stamp(server, params, origin)
+    }
+
+    /// RL-1/RL-4: a burst beyond the limit is refused with `-32005` and
+    /// `retry_after_ms`, `stamps_rate_limited` counts it, and the refused
+    /// stamp never reaches Chronomatter.
+    #[test]
+    fn burst_beyond_limit_is_refused_with_rate_limited() {
+        let server = make_server();
+        clock_chronon(&server);
+        let origin = remote_origin(7);
+        let burst = crate::server::rate_limit::DEFAULT_STAMP_BURST as usize;
+        for i in 0..burst {
+            let resp = stamp_from(&server, i, &origin);
+            assert!(
+                resp.error.is_none(),
+                "stamp {i} within burst: {:?}",
+                resp.error
+            );
+        }
+        let stamps_before = server
+            .metrics()
+            .stamps_total
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let resp = stamp_from(&server, burst, &origin);
+        let err = resp.error.expect("refused");
+        assert_eq!(err.code, jsonrpc::RATE_LIMITED);
+        assert_eq!(err.code, -32005);
+        let retry = err.data.expect("data")["retry_after_ms"]
+            .as_u64()
+            .expect("retry_after_ms");
+        assert!(retry > 0);
+        let m = server.metrics();
+        assert_eq!(
+            m.stamps_rate_limited
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            m.stamps_total.load(std::sync::atomic::Ordering::Relaxed),
+            stamps_before,
+            "a refused stamp is not stamped"
+        );
+        assert!(
+            stamp_from(&server, burst + 1, &remote_origin(8))
+                .error
+                .is_none(),
+            "another source is unaffected"
+        );
+    }
+
+    /// RL-5: inbound stamp requests from libp2p peers (including mutual
+    /// attestation requests) are limited; Calendar's internal attestation
+    /// stamps call Chronomatter directly and are not.
+    #[test]
+    fn peer_requests_are_limited_but_internal_stamps_are_exempt() {
+        let server = make_server();
+        clock_chronon(&server);
+        let peer = RequestOrigin::Libp2pPeer(libp2p::PeerId::random());
+        let burst = crate::server::rate_limit::DEFAULT_STAMP_BURST as usize;
+        for i in 0..burst {
+            assert!(stamp_from(&server, i, &peer).error.is_none());
+        }
+        let err = stamp_from(&server, burst, &peer)
+            .error
+            .expect("peer limited");
+        assert_eq!(err.code, jsonrpc::RATE_LIMITED);
+        for i in 0..100 {
+            server
+                .chronomatter()
+                .stamp(
+                    format!("internal-{i}").into_bytes(),
+                    "chronon-attestation".into(),
+                )
+                .expect("internal stamp is never rate limited");
+        }
+    }
+
+    /// Q5 default: a serialized family refuses remote stamps, accepts local ones.
+    #[test]
+    fn serialized_family_refuses_remote_stamps() {
+        let server = TimeFamilyServer::new("127.0.0.1:0", 0).expect("serialized server");
+        let err = stamp_from(&server, 0, &remote_origin(9))
+            .error
+            .expect("refused");
+        assert_eq!(err.code, jsonrpc::REMOTE_STAMP_REFUSED);
+        assert_eq!(server.calendar().latest(), None, "nothing minted");
+        assert!(stamp_from(&server, 1, &LOCAL).error.is_none());
+        assert_eq!(server.calendar().latest(), Some(1));
     }
 
     /// Spec §8.4: tick-rate exhaustion is closed structurally. Remote `stamp`
@@ -3098,7 +3241,7 @@ mod tests {
         let before = tick_count();
         for i in 0..50 {
             let params = serde_json::json!({"content": hex::encode(format!("peer-{i}"))});
-            let resp = handle_stamp(&server, params);
+            let resp = handle_stamp(&server, params, &LOCAL);
             let result = resp.result.expect("stamp succeeds");
             assert_eq!(
                 result["foretis"]["chronon_number"], 2,
@@ -3137,7 +3280,7 @@ mod tests {
     fn handle_stamp_my_chronon_block_missing_requester_tbid_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"epoch_number": 3});
-        let resp = handle_stamp_my_chronon_block(&server, params, &RequestOrigin::Http);
+        let resp = handle_stamp_my_chronon_block(&server, params, &RequestOrigin::Http(None));
         let err = resp.error.expect("missing requester_tbid must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -3146,7 +3289,7 @@ mod tests {
     fn handle_stamp_my_chronon_block_invalid_hex_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"requester_tbid": "zzzz", "epoch_number": 3});
-        let resp = handle_stamp_my_chronon_block(&server, params, &RequestOrigin::Http);
+        let resp = handle_stamp_my_chronon_block(&server, params, &RequestOrigin::Http(None));
         let err = resp.error.expect("invalid hex must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -3155,7 +3298,7 @@ mod tests {
     fn handle_stamp_my_chronon_block_missing_epoch_number_returns_error() {
         let server = make_server();
         let params = serde_json::json!({"requester_tbid": sample_tbid_hex()});
-        let resp = handle_stamp_my_chronon_block(&server, params, &RequestOrigin::Http);
+        let resp = handle_stamp_my_chronon_block(&server, params, &RequestOrigin::Http(None));
         let err = resp.error.expect("missing epoch_number must error");
         assert_eq!(err.code, jsonrpc::INVALID_PARAMS);
     }
@@ -3175,8 +3318,8 @@ mod tests {
         server.calendar().start_task_queue();
         for origin in [
             RequestOrigin::Libp2pPeer(libp2p::PeerId::random()),
-            RequestOrigin::NoisePtp,
-            RequestOrigin::Http,
+            RequestOrigin::NoisePtp(None),
+            RequestOrigin::Http(None),
         ] {
             let resp = handle_stamp_my_chronon_block(&server, block_params(), &origin);
             let err = resp.error.expect("unbound requester must be rejected");
@@ -3280,6 +3423,7 @@ mod tests {
         let stamped = handle_stamp(
             issuer,
             serde_json::json!({"content": hex::encode(content), "echo": "vp"}),
+            &LOCAL,
         )
         .result
         .expect("stamp must succeed");
@@ -3348,7 +3492,11 @@ mod tests {
     #[tokio::test]
     async fn handle_get_calendar_slice_own_tbid_serves_local_records() {
         let server = make_server();
-        handle_stamp(&server, serde_json::json!({"content": hex::encode(b"x")}));
+        handle_stamp(
+            &server,
+            serde_json::json!({"content": hex::encode(b"x")}),
+            &LOCAL,
+        );
         let params = serde_json::json!({
             "cal_chronon_start": 1,
             "count": 1,
@@ -3366,7 +3514,11 @@ mod tests {
     #[tokio::test]
     async fn handle_get_calendar_slice_foreign_tbid_without_p2p_is_error() {
         let server = make_server();
-        handle_stamp(&server, serde_json::json!({"content": hex::encode(b"x")}));
+        handle_stamp(
+            &server,
+            serde_json::json!({"content": hex::encode(b"x")}),
+            &LOCAL,
+        );
         let foreign = make_server();
         let params = serde_json::json!({
             "cal_chronon_start": 1,
@@ -3442,7 +3594,11 @@ mod tests {
     async fn handle_get_calendar_slice_latest_with_own_tbid_is_served_locally() {
         let server = make_server();
         for i in 0..3u8 {
-            handle_stamp(&server, serde_json::json!({"content": hex::encode([i])}));
+            handle_stamp(
+                &server,
+                serde_json::json!({"content": hex::encode([i])}),
+                &LOCAL,
+            );
         }
         let newest = server.current_tick();
         let params =
@@ -3476,7 +3632,11 @@ mod tests {
             // Grows the chain by one clock chronon per stamp: under B1 stamps
             // alone never add records (CHRONON_SYNCHRONICITY_SPEC §8.2).
             server.chronomatter().daemon_tick().expect("tick");
-            handle_stamp(&server, serde_json::json!({"content": hex::encode([i])}));
+            handle_stamp(
+                &server,
+                serde_json::json!({"content": hex::encode([i])}),
+                &LOCAL,
+            );
         }
         let newest = server.current_tick();
         let params = serde_json::json!({"latest": true, "count": 2});
