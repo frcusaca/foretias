@@ -1515,6 +1515,52 @@ mod tests {
         );
     }
 
+    /// B1 KAT, captured from a real `serve` run (fixture pending human review):
+    /// three stamps made during chronon k all verify under record k only, and
+    /// record k+1 commits pen k's count (3) inside the auto-attestation blob
+    /// that pen k signed as its last act.
+    #[test]
+    fn b1_kat_stamps_share_their_chronon_and_the_next_record_commits_the_count() {
+        let kat: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/b1_chronon_kat.json")).expect("kat");
+        let prev: ChrononRecord =
+            serde_json::from_value(kat["previous_chronon_record"].clone()).expect("record");
+        let own: ChrononRecord =
+            serde_json::from_value(kat["stamp_chronon_record"].clone()).expect("record");
+        let next: ChrononRecord =
+            serde_json::from_value(kat["next_chronon_record"].clone()).expect("record");
+        let server = make_server();
+        let stamps = kat["stamps"].as_array().expect("stamps");
+        assert_eq!(stamps.len(), 3);
+        for stamp in stamps {
+            let foretis: ForetisRecord =
+                serde_json::from_value(stamp["foretis"].clone()).expect("foretis");
+            let sig = hex::decode(stamp["signature"].as_str().expect("sig")).expect("hex");
+            assert_eq!(foretis.signing_chronon(), own.chronon_number);
+            assert!(stamp_verifies_under(&*server, &foretis, &sig, &own));
+            for other in [&prev, &next] {
+                assert!(!stamp_verifies_under(&*server, &foretis, &sig, other));
+            }
+        }
+        assert_eq!(
+            own.chronon_stamp_count, 0,
+            "record k opened before its stamps"
+        );
+        assert_eq!(
+            next.chronon_stamp_count, 3,
+            "record k+1 commits pen k's count"
+        );
+        let tbid_hex = own.tbid.to_hex();
+        assert!(verify_pair(&*server, &tbid_hex, &prev, &own).expect("pair k-1,k"));
+        assert!(verify_pair(&*server, &tbid_hex, &own, &next).expect("pair k,k+1"));
+        let mut miscounted = next.clone();
+        miscounted.chronon_stamp_count = 2;
+        assert!(
+            !verify_pair(&*server, &tbid_hex, &own, &miscounted).expect("pair"),
+            "the committed count is covered by pen k's forward signature"
+        );
+    }
+
     /// Human definition (2026-12-28): "Between clock ticks, every single event
     /// is signed to that chronon." Ticks 1, 2; a stamp lands in chronon 2 and
     /// is signed by pen 2 (record 2); tick 3's record commits pen 2's count.

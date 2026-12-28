@@ -1,0 +1,97 @@
+{
+ "description": "B1 KAT (CHRONON_SYNCHRONICITY_SPEC \u00a78.3 item 4): captured 2026-12-28 from a real `foretias serve --chronon-ns 3000000000` run on branch chronon-b1; three stamps made during one chronon k, all signed by pen k (record k); record k+1 commits pen k's stamp count (3). Pending human review.",
+ "messages": [
+  "b1-kat-0",
+  "b1-kat-1",
+  "b1-kat-2"
+ ],
+ "stamps": [
+  {
+   "foretis": {
+    "chronon_number": 3,
+    "content_hash": "ghu0v_XNbpGpdWxWvJ4fhWOzZ7aYF2_lnY23MNEFSDQ",
+    "echo": "UE+1798452669742370258ns",
+    "tbid": {
+     "inner": "Q12F4dzeMiEdTVrpliAJ4cUsnxTM4wXzEUC1i0BU3vlsygb0ajyEx6W5VdN12FtcB35HiGUHelirutraf5mA7x-puigrhHzhc84_8ffE5LP2AfUirau6y0_NCXV09kTQ"
+    },
+    "tbn": "tf-435d85e1dcde3221",
+    "time_being_reference_time": "UE+1798452669852639830ns"
+   },
+   "signature": "b9ffec5032b7f234ec4e770ed35a871d0e5ab8e59d94e4090bdd68098f00960e09559cf07375a01a4bb6f14d763ef6e1b6e003745fbf5652b229cf1c55da3904",
+   "signature_algorithm": "Ed25519"
+  },
+  {
+   "foretis": {
+    "chronon_number": 3,
+    "content_hash": "SW0oqyDA6Qhfim70NvpQyVBSM4jwpoznvpXTKx2rzWg",
+    "echo": "UE+1798452669906756727ns",
+    "tbid": {
+     "inner": "Q12F4dzeMiEdTVrpliAJ4cUsnxTM4wXzEUC1i0BU3vlsygb0ajyEx6W5VdN12FtcB35HiGUHelirutraf5mA7x-puigrhHzhc84_8ffE5LP2AfUirau6y0_NCXV09kTQ"
+    },
+    "tbn": "tf-435d85e1dcde3221",
+    "time_being_reference_time": "UE+1798452670016905771ns"
+   },
+   "signature": "dc6ad733918670a438667bb061d39c672c19415e12e1273a532337fe1c12d90292d03b19a3d591b05fb7b2ef69d7ea72b0eb2edbc1417f86a6b8ec42c75c4d00",
+   "signature_algorithm": "Ed25519"
+  },
+  {
+   "foretis": {
+    "chronon_number": 3,
+    "content_hash": "0fHdj-36neIACe_NuEXfzTOAKhpMxL6h-1PYrFv0yDs",
+    "echo": "UE+1798452670070008703ns",
+    "tbid": {
+     "inner": "Q12F4dzeMiEdTVrpliAJ4cUsnxTM4wXzEUC1i0BU3vlsygb0ajyEx6W5VdN12FtcB35HiGUHelirutraf5mA7x-puigrhHzhc84_8ffE5LP2AfUirau6y0_NCXV09kTQ"
+    },
+    "tbn": "tf-435d85e1dcde3221",
+    "time_being_reference_time": "UE+1798452670177534298ns"
+   },
+   "signature": "99fdbb14935b737f873d214314d9304b47db1b7362e296544b2b08510efdf1cbb77027d9a5799c44db14a51133259862ce578608e40f0e6a3f0915e41c25d00e",
+   "signature_algorithm": "Ed25519"
+  }
+ ],
+ "tbid": {
+  "inner": "Q12F4dzeMiEdTVrpliAJ4cUsnxTM4wXzEUC1i0BU3vlsygb0ajyEx6W5VdN12FtcB35HiGUHelirutraf5mA7x-puigrhHzhc84_8ffE5LP2AfUirau6y0_NCXV09kTQ"
+ },
+ "previous_chronon_record": {
+  "tick_number": 2,
+  "public_key": "bua9GqXbbPBfqSWxnXdamlVHVRuIMYLeHChfFSycqAI",
+  "signature_algorithm": "Ed25519",
+  "forward_foretis": "E_KVEJXZYqAqUcg3apPpBqAnMjq95PYSpvH5tT3gTuZ-yHgZaq_bJcoYEOwlAmv0R2lrJ58Eh8z6p_VFwCTaCg",
+  "backward_foretis": "KPphBT6ZU9HdOaa3QG1uVNaj9GzpVRPNFga5KBYVp64KQKWwQgbZA80tmfBtafdx_b0Ow954tKM2ZB3UgzJmAQ",
+  "aa_nonce": "EsgcaP7RXtO4dEE9RC0LiA",
+  "chronon_stamp_count": 0,
+  "external_attestations": [],
+  "tb_version": 0,
+  "tbid": {
+   "inner": "Q12F4dzeMiEdTVrpliAJ4cUsnxTM4wXzEUC1i0BU3vlsygb0ajyEx6W5VdN12FtcB35HiGUHelirutraf5mA7x-puigrhHzhc84_8ffE5LP2AfUirau6y0_NCXV09kTQ"
+  }
+ },
+ "stamp_chronon_record": {
+  "tick_number": 3,
+  "public_key": "ZM413uONOwopOeV50RmfwwYl87FfXu9pv2D8S77W8PE",
+  "signature_algorithm": "Ed25519",
+  "forward_foretis": "4Nv4pw9sFSA4ko2cbXSrgTO2b71jQA6Z83OYXWOLS8BXVQB-ohZHkIK7HiyicyGldFkwLTg2C2qoZB0-tcXHDA",
+  "backward_foretis": "osKTCLKaR31idiI32cIn_2pUlNBTtCk0VEM4oGa2s8F3-e-_rLaocYiQSNCMjsCahA3yLfzjv71O-l-jsNU8CQ",
+  "aa_nonce": "d4Kv8Z-d_pXYTtIvk_QMFg",
+  "chronon_stamp_count": 0,
+  "external_attestations": [],
+  "tb_version": 0,
+  "tbid": {
+   "inner": "Q12F4dzeMiEdTVrpliAJ4cUsnxTM4wXzEUC1i0BU3vlsygb0ajyEx6W5VdN12FtcB35HiGUHelirutraf5mA7x-puigrhHzhc84_8ffE5LP2AfUirau6y0_NCXV09kTQ"
+  }
+ },
+ "next_chronon_record": {
+  "tick_number": 4,
+  "public_key": "5N0zcx-D6-eO8e9yU6A1wjoILi96XvSra8iWoDhqZ38",
+  "signature_algorithm": "Ed25519",
+  "forward_foretis": "9_HPxPN-p7Gtrz-VunJDNUqSQnxNm46_Ahbe6y_JQcW9Aj21JCN6q_YCd4E-XWHvxAz8COn-cJG2a-qcu3R7CQ",
+  "backward_foretis": "rE_wxLNngAGKA8vz0UXDBs_Z3IZy_vguRdLMwHASBKWJyD6luV_bDFMA0FvkaCn27buf4ATYKnJNTnF0w69BAg",
+  "aa_nonce": "TD4-oWxFlLz2MMFi0YgyVQ",
+  "chronon_stamp_count": 3,
+  "external_attestations": [],
+  "tb_version": 0,
+  "tbid": {
+   "inner": "Q12F4dzeMiEdTVrpliAJ4cUsnxTM4wXzEUC1i0BU3vlsygb0ajyEx6W5VdN12FtcB35HiGUHelirutraf5mA7x-puigrhHzhc84_8ffE5LP2AfUirau6y0_NCXV09kTQ"
+  }
+ }
+}
