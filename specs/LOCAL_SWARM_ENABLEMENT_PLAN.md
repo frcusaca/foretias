@@ -127,6 +127,21 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
 - [x] Verify work committed to `swarm-h-dht`; merge into `swarm-enablement` (0b6f926)
       (2026-12-24 12:12)
 
+## Stream I — chronon runaway, libp2p bind error, port blocks (on `swarm-enablement` directly)
+- [x] Bug 1 root cause: a stamp mints its own chronon (R9, `Chronomatter::stamp`) and Calendar counted every recorded chronon toward `every_n_chronons` (`calendar/mod.rs` `on_tick_advance` → `schedule_attestation`); each attestation stamps locally and on its target, so attestations scheduled attestations (finalize 10-peer peer_0 calendar: 70 clock vs 2 479 stamp-minted chronons)
+      (2026-12-27 18:50)
+- [x] Bug 1 fix, option (A) (coordinator decision; no stamp semantics change): `TickObserver::on_clock_chronon`, called only by `Chronomatter::daemon_tick`; Calendar schedules attestation there. Tests first, observed failing (handlers: local stamp 5→1, remote `stamp` request 4→1, clock-only counting 3→2; swarm_cli stage (c) bound: before clock=12 stamp_minted=1553 attestations=768, after 12/21/10) (a51a9d7)
+      (2026-12-27 18:50)
+- [x] Bug 2: libp2p listen failure names the multiaddr and the OS error (`listen_error`, `swarm.rs`); regression test observed failing with `internal error: ` (cd62e6c)
+      (2026-12-27 18:50)
+- [x] swarm_cli / `start_local_peers.py` refuse port blocks overlapping the kernel ephemeral range; HOWTO documents it (c35bb8b)
+      (2026-12-27 18:50)
+- [x] Gates: fmt clean; clippy 0 warnings; `cargo test --workspace` passes except the two snapshot tests (candidate refreshed, Stream I = line shifts only); ctest 100%; Toppoli 16/17 (`toppoli_l3_stamp` known-blocked, TBID not in DHT); swarm_cli 3 consecutive runs 5/5 (+ port-guard unit test)
+      (2026-12-27 18:50)
+- [ ] 10-peer scripted re-run with per-peer clock vs stamp-minted chronons
+- [ ] Human: option (B) — timer-driven chronons, many stamps per chronon key (FORETIAS_2_P2P_2 §7, FORETIAS_2_P2P_5 "tick advance is timer-driven, not stamp-driven", foretias-v1 non-serialized) vs the per-stamp chronon of R9 / SCOPE_REDUCTION F5 / RUST_THREE_LEVEL F4 / THIN_CLIENT F5
+- [ ] Open (tick-rate exhaustion, FORETIAS_2_P2P_5): under (A) a remote peer can still grow a family's chain by sending `stamp` requests (each mints a chronon); needs (B) or an inbound stamp rate limit
+
 ## Finalize
 - [x] Merge `security-fixes` (Noise bugs 3a pinned remote static + constant-time compare, 3b well-defined static key derivation; human-authorized) into `swarm-enablement` (2dada3a); ctest passes incl. `test_pqc_bounds.c`
       (2026-12-24 12:12)
@@ -143,11 +158,13 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
   - [x] fmt clean; clippy 0 warnings; `cargo test --workspace` passes except the two snapshot tests (pending human approval)
         (2026-12-24 12:12)
   - [ ] Toppoli 16/17: `toppoli_l3_stamp` is the known-blocked test (no TBID routing in Toppoli)
-  - [ ] `swarm_cli` 5/5 in 3 of 6 runs; every failure was a P2P listen-port bind collision with a kernel ephemeral port (finalize port block 47400–47599 lies inside 32768–60999); re-run on the default 6100/16100 block
+  - [x] `swarm_cli` 5/5 in 3 of 6 runs; every failure was a P2P listen-port bind collision with a kernel ephemeral port (finalize port block 47400–47599 lies inside 32768–60999); re-run on the default 6100/16100 block — Stream I: 3 consecutive runs, 5/5 each
+        (2026-12-27 18:50)
   - [ ] Human approves the regenerated `trust_boundary` and `crypto_callsite_snapshot` snapshots
 - [x] Scripted `start_local_peers.py --peers 10` run: peers discovered, cross-verify true, attestations > 0
       (2026-12-24 12:12)
-  - [ ] Observed in that run (`--attest-every 1`, 1 s chronon): `tick_count` reached ~2 500 per peer in ~70 s and each calendar held ~1 100–1 250 attestations, i.e. chronons advance ~35/s, not 1/s — attestation stamps consume chronons and appear to re-trigger scheduling. Decide whether `every_n_chronons` should count only clock ticks
+  - [x] Observed in that run (`--attest-every 1`, 1 s chronon): `tick_count` reached ~2 500 per peer in ~70 s and each calendar held ~1 100–1 250 attestations, i.e. chronons advance ~35/s, not 1/s — attestation stamps consume chronons and appear to re-trigger scheduling. Decide whether `every_n_chronons` should count only clock ticks — decided (A): clock chronons only (Stream I, a51a9d7)
+        (2026-12-27 18:50)
 - [ ] Update `specs/INDEX.md` (correct Stream 4d status; register this Major)
 - [ ] Verify all work is complete in `/yolo/foretias/.claude/worktrees/LOCAL_SWARM_ENABLEMENT_PLAN_7316` and committed to `swarm-enablement`
 - [ ] Merge `swarm-enablement` to alpha
