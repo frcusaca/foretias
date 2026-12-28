@@ -1,6 +1,6 @@
 # Foretias — Open Work Index
 
-**Generated:** 2026-12-15 (refreshed; previous refresh 2026-06-18, alpha `74e0912`)
+**Generated:** 2026-12-15 (refreshed; previous refresh 2026-06-18, alpha `74e0912`); partial update 2026-12-27 (new Majors 0a/0b, Pure Rust canceled, swarm status)
 **Purpose:** Single reference for all plans/specs with open tasks, organized by urgency and dependency order. Deferred and backburnered features at the end.
 
 ---
@@ -34,10 +34,10 @@ These were found while refreshing the index. Nothing was ticked or unticked to "
 
 | File | Open | Done | Status |
 |------|------|------|--------|
-| `specs/LOCAL_SWARM_ENABLEMENT_PLAN.md` | — | — | **IN PROGRESS** (2026-12-15) — Streams A–D running in parallel worktrees |
+| `specs/LOCAL_SWARM_ENABLEMENT_PLAN.md` | — | — | **FINALIZING** (2026-12-27) — Streams A–H + security fixes merged on `swarm-enablement`; 10-peer run: 9/9 discovery, cross-verify, attestations VALID. Open: Stream I (attestation scheduling feedback loop), human snapshot approval, merge to alpha |
 | `specs/LOCAL_SWARM_ENABLEMENT_SPEC.md` | — | — | Spec (paired), approved 2026-12-15 |
 
-> Both files live on branch `swarm-enablement` (commit `f31a1e3`) and are **not yet on alpha**; open/done counts are tracked there.
+> Both files live on branch `swarm-enablement` and are **not yet on alpha**; open/done counts are tracked there.
 
 **Dependencies:** Gate Repair (merged).
 **Blocks:** Redundancy Phase 14 (after Stream B), Calendar Refactoring, Error Architecture implementation.
@@ -91,6 +91,26 @@ These were found while refreshing the index. Nothing was ticked or unticked to "
 - `sign_response` parameter pattern replaces `sign_tbid_message`
 - `Externalized<T>` is the canonical outbound type (concrete types removed)
 - `stamp_chronon` API gives Communerd serialization control
+
+### 0a. CNSA 2.0 PQC Migration — **SPECIFIED (initial draft), awaiting human review**
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| `specs/CNSA2_PQC_MIGRATION_SPEC.md` | — | — | Initial draft 2026-12-24; 16 open questions (§23) |
+| `specs/CNSA2_PQC_MIGRATION_PLAN.md` | Phases 0–10 | — | Phase 0 = wait for Local Swarm Enablement merge |
+
+**Dependencies:** Local Swarm Enablement merged to alpha; human answers to spec §23.
+**Description:** Human decision 2026-12-18 (no foretias2 rewrite; evolve in place): CNSA 2.0 pure PQ — ML-DSA-87 for pens and TBIDs, ML-KEM-1024, AES-256-GCM, SHA-384 — behind a project crypto trait backed by aws-lc-rs; record format v2 with Merkle-batched stamps signed at chronon close; signed checkpoints while walking from genesis always remains possible; PQ transport (TLS 1.3 MLKEM1024) for P2P and PtP. Supersedes Pure Rust Migration (8e).
+
+### 0b. Use Cases (3 layers × Grade of Service) — **SPECIFIED (initial draft), awaiting human review**
+
+| File | Open | Done | Status |
+|------|------|------|--------|
+| `specs/FORETIAS_USE_CASES_SPEC.md` | — | — | Initial draft 2026-12-24; 43 use cases, GoS-0…6 ladder, 18 gaps, Q1–Q12 open (Q13 resolved) |
+| `specs/FORETIAS_USE_CASES_PLAN.md` | — | Specify | Plan re-cut after review |
+
+**Dependencies:** none for review; several gaps close via 0 and 0a.
+**Description:** Human-requested use-case documentation in three layers (human application, time-family APIs, P2P network), graded by Grade of Service, across scale classes from embedded (PCIe) to interplanetary.
 
 ---
 
@@ -252,8 +272,8 @@ These were found while refreshing the index. Nothing was ticked or unticked to "
 
 | File | Open | Done | Status |
 |------|------|------|--------|
-| `specs/PURE_RUST_MIGRATION_SPEC.md` | — | — | **PLANNING / DRAFT** — being drafted on branch `pure-rust-plan`; not on alpha |
-| `specs/PURE_RUST_MIGRATION_PLAN.md` | — | — | **PLANNING / DRAFT** |
+| `specs/PURE_RUST_MIGRATION_SPEC.md` | — | — | **CANCELED** 2026-12-18 — superseded by `CNSA2_PQC_MIGRATION_SPEC.md` (0a) |
+| `specs/PURE_RUST_MIGRATION_PLAN.md` | 0 | — | **CANCELED** — all items `[-]` |
 
 **Description:** Retire the C11 core and libsodium/OpenSSL/liboqs in favor of a pure-Rust workspace, after deduplication (Redundancy Elimination) settles the crypto surface. Interacts with `rust_language_development_upkeep.md` UPK-3 (`pq_signing_suite!` FFI macros).
 
