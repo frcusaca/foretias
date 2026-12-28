@@ -138,7 +138,8 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
       (2026-12-27 18:50)
 - [x] Gates: fmt clean; clippy 0 warnings; `cargo test --workspace` passes except the two snapshot tests (candidate refreshed, Stream I = line shifts only); ctest 100%; Toppoli 16/17 (`toppoli_l3_stamp` known-blocked, TBID not in DHT); swarm_cli 3 consecutive runs 5/5 (+ port-guard unit test)
       (2026-12-27 18:50)
-- [ ] 10-peer scripted re-run with per-peer clock vs stamp-minted chronons
+- [x] 10-peer scripted re-run (`/yolo/swarm-enablement-finalize/peers10_demo.md`): 9/9 discovery for all 10 peers, cross-verify true on peers 3/5/8, 44 attestations per peer all VALID; per peer in 46.0 s: 46 clock chronons (1.00/s), 80–90 stamp-minted (attestation stamps), `tick_count` ~3/s (was ~35/s)
+      (2026-12-27 18:53)
 - [ ] Human: option (B) — timer-driven chronons, many stamps per chronon key (FORETIAS_2_P2P_2 §7, FORETIAS_2_P2P_5 "tick advance is timer-driven, not stamp-driven", foretias-v1 non-serialized) vs the per-stamp chronon of R9 / SCOPE_REDUCTION F5 / RUST_THREE_LEVEL F4 / THIN_CLIENT F5
 - [ ] Open (tick-rate exhaustion, FORETIAS_2_P2P_5): under (A) a remote peer can still grow a family's chain by sending `stamp` requests (each mints a chronon); needs (B) or an inbound stamp rate limit
 
