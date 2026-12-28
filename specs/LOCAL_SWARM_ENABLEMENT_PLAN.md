@@ -168,7 +168,10 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
 - [x] Scripted `start_local_peers.py --peers 10` run: peers discovered, cross-verify true, attestations > 0
       (2026-12-24 12:12)
   - [ ] Observed in that run (`--attest-every 1`, 1 s chronon): `tick_count` reached ~2 500 per peer in ~70 s and each calendar held ~1 100–1 250 attestations, i.e. chronons advance ~35/s, not 1/s — attestation stamps consume chronons and appear to re-trigger scheduling. Decide whether `every_n_chronons` should count only clock ticks — interim (A) implemented (clock chronons only, Stream I a51a9d7); (B) pending human
-- [ ] Update `specs/INDEX.md` (correct Stream 4d status; register this Major)
-- [ ] Verify all work is complete in `/yolo/foretias/.claude/worktrees/LOCAL_SWARM_ENABLEMENT_PLAN_7316` and committed to `swarm-enablement`
-- [ ] Merge `swarm-enablement` to alpha
+- [x] Update `specs/INDEX.md` (correct Stream 4d status; register this Major) — Major registered/status updated on alpha 0d3f393
+      (2026-12-28 01:23)
+- [x] Verify all work is complete in `/yolo/foretias/.claude/worktrees/LOCAL_SWARM_ENABLEMENT_PLAN_7316` and committed to `swarm-enablement` — 846 passed / 0 failed after snapshot acceptance
+      (2026-12-28 01:23)
+- [x] Merge `swarm-enablement` to alpha — merged and pushed to GitHub (alpha b744ddd)
+      (2026-12-28 01:23)
 - [ ] Remove stream worktrees

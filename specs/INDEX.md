@@ -34,10 +34,9 @@ These were found while refreshing the index. Nothing was ticked or unticked to "
 
 | File | Open | Done | Status |
 |------|------|------|--------|
-| `specs/LOCAL_SWARM_ENABLEMENT_PLAN.md` | — | — | **FINALIZING** (2026-12-27) — Streams A–H + security fixes merged on `swarm-enablement`; 10-peer run: 9/9 discovery, cross-verify, attestations VALID. Open: Stream I (attestation scheduling feedback loop), human snapshot approval, merge to alpha |
+| `specs/LOCAL_SWARM_ENABLEMENT_PLAN.md` | — | — | **MERGED to alpha 2026-12-28** — Streams A–I + security fixes; 10-peer run: 9/9 discovery, cross-verify, attestations VALID, 1.00 chronon/s. Remaining small items: `sign_tbid_message` in two handlers; chronon semantics (B) → `CHRONON_SYNCHRONICITY_SPEC.md` |
 | `specs/LOCAL_SWARM_ENABLEMENT_SPEC.md` | — | — | Spec (paired), approved 2026-12-15 |
 
-> Both files live on branch `swarm-enablement` and are **not yet on alpha**; open/done counts are tracked there.
 
 **Dependencies:** Gate Repair (merged).
 **Blocks:** Redundancy Phase 14 (after Stream B), Calendar Refactoring, Error Architecture implementation.
