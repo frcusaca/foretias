@@ -658,9 +658,10 @@ pub fn handle_ping(_server: &TimeFamilyServer, params: Value) -> JsonRpcResponse
 /// Handle `channel_bind_challenge` — Phase 12.0 channel-binding establishment.
 ///
 /// The remote Communerdette sends a nonce + channel_id + requester_tbid.
-/// Chronomatter, the TBID owner, signs (nonce ‖ channel_id ‖ responder_tbid_hex)
-/// with both the fast key (Ed25519) and the slow key (SLH-DSA); the dual-signed
-/// response is returned. A dormant node (no TBID key) returns a JSON-RPC error.
+/// `TimeFamilyServer::prove_channel_binding` has Chronomatter, the TBID owner,
+/// build and sign (nonce ‖ channel_id ‖ responder_tbid_hex) with both the fast
+/// key (Ed25519) and the slow key (SLH-DSA); the dual-signed response is
+/// returned. A dormant node (no TBID key) returns a JSON-RPC error.
 /// // SIGN(local-tbid, fast-key+slow-key)
 pub fn handle_channel_bind_challenge(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse {
     let id = params.get("id").cloned();
@@ -678,19 +679,14 @@ pub fn handle_channel_bind_challenge(server: &TimeFamilyServer, params: Value) -
 
     let responder_tbid_hex = server.tbid().to_hex();
 
-    // Build the canonical message: nonce_bytes ‖ channel_id_bytes ‖ responder_tbid_hex_bytes
     let nonce_bytes = match hex::decode(&nonce_hex) {
         Ok(b) => b,
         Err(_) => return jsonrpc::JsonRpcResponse::error(id, -32602, "nonce not hex".to_string()),
     };
-    let mut msg = Vec::new();
-    msg.extend_from_slice(&nonce_bytes);
-    msg.extend_from_slice(channel_id.as_bytes());
-    msg.extend_from_slice(responder_tbid_hex.as_bytes());
 
-    // Dual-sign with the TBID secret key (Ed25519 || SLH-DSA, 49920 bytes total).
-    // The Chronomatter owns the TBID key, so it signs its own identity proof.
-    let combined_sig = match server.chronomatter().sign_tbid_message(&msg) {
+    // Chronomatter builds nonce ‖ channel_id ‖ responder_tbid_hex and dual-signs
+    // it with the TBID key (Ed25519 || SLH-DSA, 49920 bytes total).
+    let combined_sig = match server.prove_channel_binding(&nonce_bytes, &channel_id) {
         Ok(s) => s,
         Err(e) => {
             return jsonrpc::JsonRpcResponse::error(id, -32000, format!("signing failed: {e}"))
@@ -718,9 +714,9 @@ pub fn handle_channel_bind_challenge(server: &TimeFamilyServer, params: Value) -
 
 /// Handle `authenticated_ping` — Phase 12.3 L2 liveness.
 ///
-/// Remote Communerdette sends a challenge hex. We sign (challenge ‖ responder_tbid_hex)
-/// with the local TBID's Ed25519 fast key: the first 64 bytes of the TBID signature
-/// produced by Chronomatter, the TBID owner (spec §12.2).
+/// Remote Communerdette sends a challenge hex. `TimeFamilyServer::answer_ping` has
+/// Chronomatter, the TBID owner, build and sign (challenge ‖ responder_tbid_hex)
+/// with the local TBID's Ed25519 fast key (spec §12.2).
 /// // SIGN(local-tbid, fast-key)
 pub fn handle_authenticated_ping(server: &TimeFamilyServer, params: Value) -> JsonRpcResponse {
     let id = params.get("id").cloned();
@@ -737,23 +733,16 @@ pub fn handle_authenticated_ping(server: &TimeFamilyServer, params: Value) -> Js
         }
     };
     let responder_tbid_hex = server.tbid().to_hex();
-    let mut msg = Vec::new();
-    msg.extend_from_slice(&challenge);
-    msg.extend_from_slice(responder_tbid_hex.as_bytes());
 
-    // The Chronomatter owns the TBID key: sign with both keys, then keep the
-    // Ed25519 (fast-key) portion (first 64 bytes).
-    let combined_sig = match server.chronomatter().sign_tbid_message(&msg) {
+    // Chronomatter builds challenge ‖ responder_tbid_hex and signs it with the
+    // TBID's Ed25519 (fast-key) half.
+    let fast_sig = match server.answer_ping(&challenge) {
         Ok(s) => s,
         Err(e) => {
             return jsonrpc::JsonRpcResponse::error(id, -32000, format!("signing failed: {e}"))
         }
     };
-    let sig_bytes = combined_sig.as_bytes();
-    if sig_bytes.len() < 64 {
-        return jsonrpc::JsonRpcResponse::error(id, -32000, "signature too short".to_string());
-    }
-    let fast_sig_hex = hex::encode(&sig_bytes[..64]);
+    let fast_sig_hex = hex::encode(fast_sig);
 
     jsonrpc::JsonRpcResponse::success(
         id,

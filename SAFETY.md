@@ -120,11 +120,11 @@ key (dormant / verify-only) cannot register; it only discovers. Unsigned records
 2. Internal calls (Calendar -> Chronomatter, Chronomatter -> Calendar) do NOT need signing. They're within the same trust boundary.
 3. Signing happens at the external boundary: just before transmitting to `CommunerdetteLine` for external delivery.
 4. No component signs for another. Each keeps its own signing key.
-5. `TimeFamilyServer` has no `sign_tbid_message` (removed 2026-12-28). Each component uses its own signing API; the `channel_bind_challenge` / `authenticated_ping` identity proofs are signed by Chronomatter (`Chronomatter::sign_tbid_message`), the TBID owner.
+5. No generic TBID signer is reachable outside Chronomatter (P8 option (c), 2026-12-28). `Chronomatter::sign_tbid_message` is private to core-engine; Chronomatter exposes only narrow methods that build their own signed bytes: `prove_channel_binding(nonce, channel_id)` (signs `nonce ‖ channel_id ‖ tbid_hex`, both halves), `answer_ping(challenge)` (signs `challenge ‖ tbid_hex`, Ed25519 half) and `sign_registration_payload(canonical)` (Ed25519 half, for DHT `PeerRegistrationRecord`s via `RegistrationSigner`). The `channel_bind_challenge` / `authenticated_ping` JSON-RPC handlers reach the first two only through the same-named `TimeFamilyServer` pass-throughs and never hold a `Chronomatter` reference or a signer.
 
 ### Implementation References
 
-- Chronomatter: `p2p/core-engine/src/chronomatter/mod.rs` — `sign_tbid_message()`, `generate_and_store_keypair()`
+- Chronomatter: `p2p/core-engine/src/chronomatter/mod.rs` — `prove_channel_binding()`, `answer_ping()`, `sign_registration_payload()` (private `sign_tbid_message()` underneath), `generate_and_store_keypair()`
 - Calendar: `p2p/foretias-server/src/calendar/mod.rs` — `sign_foretis()`, `calendar_public_key()`
 - Communerd: `p2p/foretias-server/src/communerd/mod.rs` — heartbeat / probity signing with its session key; relays (never signs) Chronomatter-signed `PeerRegistrationRecord`s (`communerd/registration.rs`)
 - Chronomatter (DHT registration): `p2p/foretias-server/src/communerd/registration.rs` — `impl RegistrationSigner for Chronomatter`

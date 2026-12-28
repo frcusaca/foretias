@@ -115,8 +115,9 @@ This mirrors how crypto_server provides fundamentals. Items and transmitted data
 - Scope is limited to trust-boundary envelope parsing.
 - **Recommendation:** Rename to `CleanAuthParseError`.
 
-**Finding N11: `sign_tbid_message` — NOT deprecated**
-(@Human: The single-line passthroughs on `TimeFamilyServer` exist to expose Chronomatter's signing capability to the server's JSON-RPC handlers without giving handlers direct access to Chronomatter. `sign_tbid_message` specifically is used by `handle_channel_bind_challenge` and `handle_authenticated_ping` for dual-key TBID signing (Ed25519 + SLH-DSA). These passthroughs are intentional delegation — they keep the server API surface clean.)
+**Finding N11: `sign_tbid_message` — RESOLVED 2026-12-28 (P8 option (c))**
+
+Resolved 2026-12-28 by the human's P8 option (c): the delegation pattern is kept (handlers still get no direct access to Chronomatter), but the generic signer is replaced by narrow ones. `Chronomatter::prove_channel_binding(nonce, channel_id)` and `Chronomatter::answer_ping(challenge)` each build their own signed bytes (`nonce ‖ channel_id ‖ tbid_hex`; `challenge ‖ tbid_hex`) and are reached only through the same-named `TimeFamilyServer` pass-throughs. `Chronomatter::sign_tbid_message` is now private to core-engine; `TimeFamilyServer::sign_tbid_message` no longer exists. Wire format unchanged. The original finding is kept below for history.
 
 - `foretias-server/src/server/mod.rs:196` — delegates to `Chronomatter::sign_tbid_message()`
 - **Actively used** at `handlers.rs:526` (`handle_channel_bind_challenge`) and `handlers.rs:577` (`handle_authenticated_ping`).

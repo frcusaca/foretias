@@ -228,6 +228,39 @@ impl TimeFamilyServer {
         self.chronomatter.tbid()
     }
 
+    /// Channel-binding proof for this node's TBID (spec §12.0).
+    ///
+    /// Delegates to `Chronomatter::prove_channel_binding`, which signs
+    /// `nonce ‖ channel_id ‖ tbid_hex` itself; handlers never hold the TBID
+    /// key or a generic signer. Returns Ed25519_SIG(64) ‖ SLH-DSA_SIG(49856).
+    ///
+    /// # Errors
+    /// Fails on a dormant (verify-only) node, which has no TBID signing key.
+    /// // SIGN(local-tbid, fast-key+slow-key)
+    pub fn prove_channel_binding(
+        &self,
+        nonce: &[u8],
+        channel_id: &str,
+    ) -> Result<foretias_core::foretias::types::SignatureBytes, foretias_core::error::NodeError>
+    {
+        self.chronomatter.prove_channel_binding(nonce, channel_id)
+    }
+
+    /// Authenticated-ping answer for this node's TBID (spec §12.2).
+    ///
+    /// Delegates to `Chronomatter::answer_ping`, which signs
+    /// `challenge ‖ tbid_hex` itself and returns the Ed25519 (fast-key) half.
+    ///
+    /// # Errors
+    /// Fails on a dormant (verify-only) node, which has no TBID signing key.
+    /// // SIGN(local-tbid, fast-key)
+    pub fn answer_ping(
+        &self,
+        challenge: &[u8],
+    ) -> Result<[u8; 64], foretias_core::error::NodeError> {
+        self.chronomatter.answer_ping(challenge)
+    }
+
     pub fn tbn(&self) -> &str {
         self.chronomatter.tbn()
     }

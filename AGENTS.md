@@ -655,7 +655,7 @@ Calendar hands result to CommunerdetteLine → Calendar signs with Calendar's ke
 Chronomatter hands result to CommunerdetteLine → Chronomatter signs with Chronomatter's key
 ```
 
-**Never use `sign_tbid_message` on `TimeFamilyServer`** — each component's own signing API replaces it.
+**No generic TBID signer outside Chronomatter** (P8 option (c), 2026-12-28). `Chronomatter::sign_tbid_message` is private; Chronomatter exposes narrow methods that build their own signed bytes — `prove_channel_binding(nonce, channel_id)` (`nonce ‖ channel_id ‖ tbid_hex`, Ed25519 + SLH-DSA), `answer_ping(challenge)` (`challenge ‖ tbid_hex`, Ed25519) and `sign_registration_payload(canonical)` (DHT registration, Ed25519). JSON-RPC handlers reach the first two only through the same-named `TimeFamilyServer` pass-throughs, never through a `Chronomatter` reference, so a handler cannot make the TBID key sign arbitrary bytes.
 
 **Implementation status:** Chronomatter, Calendar, and Communerd each now own their own signing key and manage their own signing lifecycle independently. See `SAFETY.md` for the full signing key ownership table and per-component key management details.
 

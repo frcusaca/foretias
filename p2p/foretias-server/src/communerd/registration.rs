@@ -72,8 +72,6 @@ pub const MAX_PROVIDERS_PER_KEY: usize = 64;
 /// An honest record is a few hundred bytes; the cap keeps a hostile value
 /// (Kademlia allows up to 65 KiB) from reaching the JSON decoder.
 pub const MAX_REGISTRATION_RECORD_BYTES: usize = 4096;
-/// Ed25519 signature length — the fast-key prefix of a TBID signature.
-const ED25519_SIG_LEN: usize = 64;
 
 /// Signs DHT registration records on behalf of the TBID they claim.
 ///
@@ -92,12 +90,8 @@ impl RegistrationSigner for Chronomatter {
     /// used so the record stays small and verifiable by `verify_with(Ed25519)`.
     // SIGN(local-tbid, fast-key)
     fn sign_registration(&self, canonical: &[u8]) -> Result<Vec<u8>, NodeError> {
-        let combined = self.sign_tbid_message(canonical)?;
-        combined
-            .as_bytes()
-            .get(..ED25519_SIG_LEN)
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| NodeError::Internal("TBID signature shorter than Ed25519".into()))
+        self.sign_registration_payload(canonical)
+            .map(|sig| sig.to_vec())
     }
 }
 
@@ -420,6 +414,9 @@ pub(super) fn registered_at(clock: &dyn Clock) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ed25519 signature length — the fast-key prefix of a TBID signature.
+    const ED25519_SIG_LEN: usize = 64;
 
     #[test]
     fn unconfirmed_backoff_doubles_and_caps() {

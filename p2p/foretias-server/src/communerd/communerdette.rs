@@ -319,16 +319,6 @@ pub trait ChannelBindingGate: Sized {
         target_tbid: &Tbid,
     ) -> Result<bool, CommunerdetteError>;
 
-    /// Verify SLH-DSA slow-key signature only.
-    /// // VERIFY(remote-tbid, slow-key)
-    fn verify_slow_only(
-        &self,
-        crypto: &dyn CryptoServer,
-        nonce: &[u8],
-        channel_id: &str,
-        target_tbid: &Tbid,
-    ) -> Result<bool, CommunerdetteError>;
-
     /// Verify both keys via TBID V1 C verifier. Returns `CleanFullyAuthenticated<ChannelBinding>`.
     /// // VERIFY(remote-tbid, fast-key+slow-key)
     fn verify_full(
@@ -361,30 +351,6 @@ impl ChannelBindingGate for UnverifiedSignatureEnvelopeChannelBinding {
                 "Ed25519",
                 &msg,
                 &fast_sig,
-            )
-            .map_err(|e| {
-                CommunerdetteError::CleanAuth(CleanAuthError::Crypto(NodeError::Crypto(e)))
-            })?;
-        Ok(ok)
-    }
-
-    fn verify_slow_only(
-        &self,
-        crypto: &dyn CryptoServer,
-        nonce: &[u8],
-        channel_id: &str,
-        target_tbid: &Tbid,
-    ) -> Result<bool, CommunerdetteError> {
-        check_binding_fields(self.inner(), nonce, channel_id, target_tbid)?;
-        let slow_sig = hex::decode(&self.inner().slow_sig)
-            .map_err(|_| CommunerdetteError::Structural("slow_sig not hex".into()))?;
-        let msg = binding_msg(nonce, channel_id, &self.inner().responder_tbid);
-        let ok = crypto
-            .verify_with(
-                &target_tbid.slh_dsa_public_key(),
-                "SLH-DSA-SHA2-256f",
-                &msg,
-                &slow_sig,
             )
             .map_err(|e| {
                 CommunerdetteError::CleanAuth(CleanAuthError::Crypto(NodeError::Crypto(e)))

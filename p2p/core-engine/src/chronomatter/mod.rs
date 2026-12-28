@@ -165,10 +165,11 @@ impl Chronomatter {
 
     /// Sign a message with this TBID's secret key (Ed25519 + SLH-DSA combined).
     ///
-    /// Returns Ed25519_SIG(64) ‖ SLH-DSA_SIG(49856) = 49920 bytes.
-    /// Used by channel-binding and authenticated-ping handlers to prove TBID ownership.
+    /// Returns Ed25519_SIG(64) ‖ SLH-DSA_SIG(49856) = 49920 bytes. Private: the
+    /// public signing surface is the narrow methods below, each of which builds
+    /// its own signed bytes (P8 option (c), 2026-12-28).
     /// // SIGN(local-tbid, fast-key+slow-key)
-    pub fn sign_tbid_message(
+    fn sign_tbid_message(
         &self,
         msg: &[u8],
     ) -> Result<crate::foretias::types::SignatureBytes, crate::error::NodeError> {
@@ -179,6 +180,71 @@ impl Chronomatter {
             ))?
             .sign(msg)
             .map_err(crate::error::NodeError::Crypto)
+    }
+
+    /// Prove ownership of this TBID for a channel binding (spec §12.0).
+    ///
+    /// Signs `nonce ‖ channel_id ‖ tbid_hex` with both TBID halves and returns
+    /// Ed25519_SIG(64) ‖ SLH-DSA_SIG(49856). Chronomatter builds the signed bytes
+    /// itself, so callers cannot make the TBID key sign arbitrary bytes.
+    ///
+    /// # Errors
+    /// Returns an error when this Chronomatter has no TBID signing key
+    /// (dormant / verify-only) or signing fails.
+    /// // SIGN(local-tbid, fast-key+slow-key)
+    pub fn prove_channel_binding(
+        &self,
+        nonce: &[u8],
+        channel_id: &str,
+    ) -> Result<crate::foretias::types::SignatureBytes, NodeError> {
+        let tbid_hex = self.tbid.to_hex();
+        let mut msg = Vec::with_capacity(nonce.len() + channel_id.len() + tbid_hex.len());
+        msg.extend_from_slice(nonce);
+        msg.extend_from_slice(channel_id.as_bytes());
+        msg.extend_from_slice(tbid_hex.as_bytes());
+        self.sign_tbid_message(&msg)
+    }
+
+    /// Answer an authenticated-ping challenge (spec §12.2).
+    ///
+    /// Signs `challenge ‖ tbid_hex` and returns the Ed25519 (fast-key) half of
+    /// the TBID signature. Chronomatter builds the signed bytes itself, so
+    /// callers cannot make the TBID key sign arbitrary bytes.
+    ///
+    /// # Errors
+    /// Returns an error when this Chronomatter has no TBID signing key
+    /// (dormant / verify-only) or signing fails.
+    /// // SIGN(local-tbid, fast-key)
+    pub fn answer_ping(&self, challenge: &[u8]) -> Result<[u8; 64], NodeError> {
+        let tbid_hex = self.tbid.to_hex();
+        let mut msg = Vec::with_capacity(challenge.len() + tbid_hex.len());
+        msg.extend_from_slice(challenge);
+        msg.extend_from_slice(tbid_hex.as_bytes());
+        self.sign_tbid_fast(&msg)
+    }
+
+    /// Sign a DHT `PeerRegistrationRecord` canonical payload with the TBID's
+    /// Ed25519 (fast-key) half, for `RegistrationSigner` in foretias-server.
+    ///
+    /// Only the Ed25519 half is produced, so this cannot yield a dual-key
+    /// channel-binding proof (LOCAL_SWARM_ENABLEMENT_SPEC §5 D7).
+    ///
+    /// # Errors
+    /// Returns an error when this Chronomatter has no TBID signing key
+    /// (dormant / verify-only) or signing fails.
+    /// // SIGN(local-tbid, fast-key)
+    pub fn sign_registration_payload(&self, canonical: &[u8]) -> Result<[u8; 64], NodeError> {
+        self.sign_tbid_fast(canonical)
+    }
+
+    /// Ed25519 (fast-key) half of the TBID signature over `msg`.
+    fn sign_tbid_fast(&self, msg: &[u8]) -> Result<[u8; 64], NodeError> {
+        let combined = self.sign_tbid_message(msg)?;
+        combined
+            .as_bytes()
+            .get(..64)
+            .and_then(|fast| <[u8; 64]>::try_from(fast).ok())
+            .ok_or_else(|| NodeError::Internal("TBID signature shorter than Ed25519".into()))
     }
 
     /// Return the public key of the most recently generated tick keypair, if any.
@@ -815,6 +881,74 @@ mod tests {
         assert_eq!(cm.tbid(), *cal_init.read().tbid());
         assert_eq!(cm.tbn(), cal_init.read().tbn());
         assert!(!cm.has_tbid_signing_key());
+    }
+
+    /// Channel-binding proof: Chronomatter signs exactly
+    /// `nonce ‖ channel_id ‖ tbid_hex` (spec §12.0) with both TBID halves.
+    #[test]
+    fn prove_channel_binding_signs_nonce_channel_id_tbid_hex() {
+        let (cm, _last, _cal) = make_chronomatter();
+        let nonce = [0x5Au8; 32];
+        let channel_id = "/ip4/127.0.0.1/tcp/24601";
+        let proof = cm.prove_channel_binding(&nonce, channel_id).unwrap();
+        assert_eq!(proof.as_bytes().len(), 64 + 49_856);
+
+        let mut msg = nonce.to_vec();
+        msg.extend_from_slice(channel_id.as_bytes());
+        msg.extend_from_slice(cm.tbid().to_hex().as_bytes());
+        let reference = cm.sign_tbid_message(&msg).unwrap();
+        // Ed25519 is deterministic; the SLH-DSA half is randomized.
+        assert_eq!(proof.as_bytes()[..64], reference.as_bytes()[..64]);
+        let crypto = cm.crypto_server();
+        assert!(crypto
+            .verify_with(
+                &cm.tbid().ed25519_public_key(),
+                "Ed25519",
+                &msg,
+                &proof.as_bytes()[..64]
+            )
+            .unwrap());
+    }
+
+    /// Authenticated-ping answer: Ed25519 half of the TBID signature over
+    /// exactly `challenge ‖ tbid_hex` (spec §12.2).
+    #[test]
+    fn answer_ping_signs_challenge_tbid_hex_with_fast_key() {
+        let (cm, _last, _cal) = make_chronomatter();
+        let challenge = [0xC3u8; 32];
+        let answer = cm.answer_ping(&challenge).unwrap();
+
+        let mut msg = challenge.to_vec();
+        msg.extend_from_slice(cm.tbid().to_hex().as_bytes());
+        let reference = cm.sign_tbid_message(&msg).unwrap();
+        assert_eq!(answer[..], reference.as_bytes()[..64]);
+        let crypto = cm.crypto_server();
+        assert!(crypto
+            .verify_with(&cm.tbid().ed25519_public_key(), "Ed25519", &msg, &answer)
+            .unwrap());
+    }
+
+    /// Without its TBID key (dormant / verify-only) Chronomatter refuses both
+    /// identity proofs with an error instead of panicking.
+    #[test]
+    fn identity_proofs_fail_without_tbid_key() {
+        let (cm_init, _, cal_init) = make_chronomatter();
+        cm_init.stamp(b"init".to_vec(), "init".to_string()).unwrap();
+        let tmp = std::env::temp_dir().join(format!(
+            "chronomatter_proof_test_{}.json",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, serde_json::to_string(&*cal_init.read()).unwrap()).unwrap();
+        let crypto =
+            Arc::from(crypto_server::new_software(crypto_server::ForetiasCurve::Ed25519).unwrap());
+        let observer = Arc::new(DummyObserver {
+            last_tick: Arc::new(AtomicU64Std::new(0)),
+            calendar: Arc::new(RwLock::new(Calendar::new(cm_init.tbid(), cm_init.tbn()))),
+        });
+        let cm = Chronomatter::from_calendar(tmp.to_str().unwrap(), crypto, observer).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(cm.prove_channel_binding(&[1u8; 32], "chan").is_err());
+        assert!(cm.answer_ping(&[2u8; 32]).is_err());
     }
 
     #[test]
