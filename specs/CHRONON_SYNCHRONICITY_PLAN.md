@@ -57,35 +57,52 @@
 
 ## Phase 1: Chronon (B) in the v1 format — "B1" (M–L, ≈ 3–5 days) — if Q1 = B1
 
-- [ ] Create the integration worktree:
+- [ ] Create the integration worktree: *Deviation (2026-12-28): implemented on the single feature branch `chronon-b1` in `/yolo/foretias/.claude/worktrees/chronon-b1_5803` (from alpha be39d9b) at the coordinator's direction, pending Q1; not ticked.*
       `git worktree add -b chronon-sync /yolo/foretias/.claude/worktrees/CHRONON_SYNCHRONICITY_PLAN_5803 alpha`
 - [ ] `cd /yolo/foretias/.claude/worktrees/CHRONON_SYNCHRONICITY_PLAN_5803`; reset the session working directory to
       the full worktree path.
 - [ ] Create the phase worktree:
       `git worktree add -b csync-p1 /yolo/foretias/.claude/worktrees/csync-p1_5803 chronon-sync`
-- [ ] Tests first (observe failing under today's R9 behaviour):
-  - [ ] `stamps_between_ticks_share_a_chronon`: tick, tick, 5 stamps, tick → all 5 stamps at chronon 2, each verifies
+- [x] Tests first (observe failing under today's R9 behaviour):
+      (2026-12-28 02:19)
+  - [x] `stamps_between_ticks_share_a_chronon`: tick, tick, 5 stamps, tick → all 5 stamps at chronon 2, each verifies
         under record 2 only; record 3 `chronon_stamp_count == 5`; chain length 3.
-  - [ ] `stamp_flood_does_not_grow_chain`: 1,000 stamps between two ticks → chain length unchanged.
-  - [ ] `stamp_before_genesis_opens_chronon_one`.
-  - [ ] `serialized_source_mints_per_stamp` (chronon_ns = 0 / `--serialized`): today's behaviour preserved.
-  - [ ] `stamp_races_tick_lands_in_one_chronon` (production lock; signature by that chronon's pen).
-  - [ ] Handler test: remote `stamp` requests do not change `tick_count` of an oscillator family.
-  - [ ] Attestation test: evidence recorded on the exact local chronon of the local stamp; echo unique per attempt.
-  - [ ] `swarm_cli` stage (c): stamp-minted chronons = 0 for oscillator families; `tick_count` within clock rate ± 1.
-- [ ] `Chronomatter::stamp`: per-source branch (spec §8.2 items 1–2); genesis-on-first-stamp.
-- [ ] Stamp count committed in record k+1; update blob/field docs in `tick.rs` (spec §8.2 item 3).
-- [ ] `ForetisRecord::signing_chronon` doc comment (spec §8.2 item 4); no behaviour change.
-- [ ] `record_chronon_attestation`: exact chronon; echo `attest-{target_prefix}-{counter}` (spec §8.2 item 6).
-- [ ] Rewrite `chronomatter_stamp_between_ticks_is_signed_by_its_own_record` and `concurrent_stamp_stress.rs`
+        (2026-12-28 02:19)
+  - [x] `stamp_flood_does_not_grow_chain`: 1,000 stamps between two ticks → chain length unchanged.
+        (2026-12-28 02:19)
+  - [x] `stamp_before_genesis_opens_chronon_one`.
+        (2026-12-28 02:19)
+  - [x] `serialized_source_mints_per_stamp` (chronon_ns = 0 / `--serialized`): today's behaviour preserved.
+        (2026-12-28 02:19)
+  - [x] `stamp_races_tick_lands_in_one_chronon` (production lock; signature by that chronon's pen).
+        (2026-12-28 02:19)
+  - [x] Handler test: remote `stamp` requests do not change `tick_count` of an oscillator family.
+        (2026-12-28 02:19)
+  - [x] Attestation test: evidence recorded on the exact local chronon of the local stamp; echo unique per attempt.
+        (2026-12-28 02:19)
+  - [x] `swarm_cli` stage (c): stamp-minted chronons = 0 for oscillator families; `tick_count` within clock rate ± 1.
+        (2026-12-28 02:19)
+- [x] `Chronomatter::stamp`: per-source branch (spec §8.2 items 1–2); genesis-on-first-stamp.
+      (2026-12-28 02:19)
+- [x] Stamp count committed in record k+1; update blob/field docs in `tick.rs` (spec §8.2 item 3).
+      (2026-12-28 02:19)
+- [x] `ForetisRecord::signing_chronon` doc comment (spec §8.2 item 4); no behaviour change.
+      (2026-12-28 02:19)
+- [x] `record_chronon_attestation`: exact chronon; echo `attest-{target_prefix}-{counter}` (spec §8.2 item 6).
+      (2026-12-28 02:19)
+- [x] Rewrite `chronomatter_stamp_between_ticks_is_signed_by_its_own_record` and `concurrent_stamp_stress.rs`
       to the (B) semantics (spec §8.3 items 3, 5).
-- [ ] Stream E KAT: keep `testdata/swarm_recon_kat.json` byte-identical; rename the test to a historical v1
+      (2026-12-28 02:19)
+- [x] Stream E KAT: keep `testdata/swarm_recon_kat.json` byte-identical; rename the test to a historical v1
       per-stamp vector with the count assertion documented as historical; capture a new B1 KAT from a B1 `serve`
       run; present both to the human.
-- [ ] Update spec rows F5 (`SCOPE_REDUCTION_SPEC.md`), F4/F5 (`RUST_THREE_LEVEL_INSTANTIATION_SPEC.md`), F5
+      (2026-12-28 02:19)
+- [x] Update spec rows F5 (`SCOPE_REDUCTION_SPEC.md`), F4/F5 (`RUST_THREE_LEVEL_INSTANTIATION_SPEC.md`), F5
       (`THIN_CLIENT_SPEC.md`) and the tests implementing them ("different foretis; chronon non-decreasing").
-- [ ] Mark `LOCAL_SWARM_ENABLEMENT_SPEC.md` R9 and `foretias-v1.md` §2.2 as superseded by this spec (pointer lines,
+      (2026-12-28 02:19)
+- [x] Mark `LOCAL_SWARM_ENABLEMENT_SPEC.md` R9 and `foretias-v1.md` §2.2 as superseded by this spec (pointer lines,
       no rewrite).
+      (2026-12-28 02:19)
 - [ ] Snapshot candidates (`crypto_callsite_snapshot`, `trust_boundary`) regenerated, diff saved, files restored,
       diff presented to the human.
 - [ ] Gates: fmt, clippy (0 warnings), `cargo test --workspace --no-fail-fast`, Toppoli `--include-ignored`,
@@ -96,11 +113,13 @@
 
 - [ ] Create the phase worktree:
       `git worktree add -b csync-p2 /yolo/foretias/.claude/worktrees/csync-p2_5803 chronon-sync`
-- [ ] Tests first (spec §8.6 RL-7): token-bucket unit tests; handler refuses a burst with `-32005` +
+- [x] Tests first (spec §8.6 RL-7): token-bucket unit tests; handler refuses a burst with `-32005` +
       `retry_after_ms` and increments `stamps_rate_limited`; bucket table bounded (LRU); internal Calendar stamps
       exempt; under B2 / `Serialized`: 1,000 remote stamps in one clock chronon grow the chain by ≤ G + 1.
-- [ ] Implement RL-1..RL-6 in the server handler layer (before Chronomatter); config flags `--stamp-rate`,
+      (2026-12-28 02:19)
+- [x] Implement RL-1..RL-6 in the server handler layer (before Chronomatter); config flags `--stamp-rate`,
       `--stamp-burst`, `--max-minted-per-chronon`.
+      (2026-12-28 02:19)
 - [ ] Verify all work is committed to `csync-p2`; merge into `chronon-sync`.
 
 ## Phase 1-alt: B2 path (only if Q1 = B2)

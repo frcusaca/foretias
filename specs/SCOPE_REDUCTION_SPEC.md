@@ -455,7 +455,7 @@ Three test tiers, matching the three instantiation levels. Each tier is independ
 | F2 | Stamp-verify roundtrip | `verify("hello", stamp("hello"))` returns `true` |
 | F3 | Wrong content fails verification | `verify("wrong", stamp("hello"))` returns `false` |
 | F4 | Empty content stamps | `stamp("")` succeeds; roundtrip verifies |
-| F5 | Multiple stamps produce distinct Foretis | Two `stamp("hello")` calls produce different `tick_number` values |
+| F5 | Multiple stamps produce distinct Foretis | Two `stamp("hello")` calls produce different Foretis (different echo, claimed time and signature); the chronon number is non-decreasing and equal when both land in the same chronon. *Restated 2026-12-28 by `CHRONON_SYNCHRONICITY_SPEC.md` §8.3 item 6 (was: "different `tick_number` values"); an identical `(content, echo)` repeated within one chronon returns the existing stamp (§O Q3 default), so clients send a fresh echo per call.* |
 | F6 | Tick monotonicity | `tick_number` increases with each stamp |
 | F7 | Calendar reflects stamps | `calendar_slice(0, 10)` returns all stamped records in order |
 | F8 | Identity accessors return valid data | `public_key()`, `tbid()`, `tbn()` return non-empty, well-formed values |

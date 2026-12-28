@@ -293,8 +293,8 @@ Options:
 | F1 | Stamp produces valid Foretis | `stamp("hello")` returns correct `content_hash`, `tick_number`, `echo`, `tbn` |
 | F2 | Stamp-verify roundtrip | `verify("hello", stamp("hello"))` returns `true` |
 | F3 | Wrong content fails verification | `verify("wrong", stamp("hello"))` returns `false` |
-| F4 | Multiple stamps produce distinct Foretis | Two `stamp("hello")` calls produce different `tick_number` values |
-| F5 | Tick monotonicity | `tick_number` increases with each stamp |
+| F4 | Multiple stamps produce distinct Foretis | Two `stamp("hello")` calls produce different Foretis; the chronon number is equal when both land in the same chronon. *Restated 2026-12-28 by `CHRONON_SYNCHRONICITY_SPEC.md` §8.3 item 6 (was: "different `tick_number` values").* |
+| F5 | Tick monotonicity | The chronon number is non-decreasing across stamps; it advances only by the family's clock (oscillator) or per stamp (serialized source). *Restated 2026-12-28 by `CHRONON_SYNCHRONICITY_SPEC.md` §8.3 item 6 (was: "`tick_number` increases with each stamp").* |
 | F6 | Calendar reflects stamps | `calendar_slice(0, 10)` returns all stamped records in order |
 | F7 | Identity accessors return valid data | `public_key()`, `tbid()`, `tbn()` return well-formed values |
 | F8 | Persistence roundtrip | Stamp → persist → `from_persist()` → verify original stamps |

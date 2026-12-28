@@ -69,6 +69,8 @@ A **time being** is a computational entity devoted to maintaining temporal integ
 - Public keys can only attest to Foretises signed after their own start boundary. The existence of a subsequent chronon defines the end of the period during which a Foretis could have taken place.
 
 ### 2.2 Chronon: the Foretias Self-Attestation Methodology
+> **Superseded in part (2026-12-28)** by `CHRONON_SYNCHRONICITY_SPEC.md` §3.2 C-6 and §3.4: chronon numbers are a
+> sequence starting at 1, not nanoseconds since the Unix epoch; wall-clock claims are separate, self-asserted fields.
 
 A **chronon** is a discrete duration of time in the Foretias protocol. Each chronon has its own Ed25519 keypair. Chronons form a numbered chain: chronon 0, chronon 1, chronon 2, ...
 

@@ -105,7 +105,13 @@ enum Commands {
         #[arg(long)]
         serialized_accept_remote: bool,
     },
-    /// Stamp content via TimeFamilyServer
+    /// Stamp content via TimeFamilyServer.
+    ///
+    /// The stamp carries the number of the chronon open on the server when it was
+    /// made and is signed by that chronon's key, which is cryptographically disabled
+    /// when the chronon ends. Stamps made in the same chronon share its number; the
+    /// next calendar record states how many there were. A stamp never starts a new
+    /// chronon unless the server runs with --serialized.
     Stamp {
         /// Message to stamp
         #[arg(short, long)]

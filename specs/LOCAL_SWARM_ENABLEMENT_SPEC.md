@@ -108,6 +108,9 @@ tampered TBID, truncated/over-long signature, wrong tb_version). Also report wha
 its TBID (today: only "public_key non-empty") and fix or flag.
 
 ### R9 — Stamp ↔ tick correspondence for attestation fetches
+> **Superseded (2026-12-28)** for oscillator (and future event) sources by `CHRONON_SYNCHRONICITY_SPEC.md` §3 and
+> §8.2 (B1, branch `chronon-b1`): a stamp no longer mints a chronon; it is signed by the open chronon's pen and record
+> k+1 commits pen k's stamp count. "A stamp is its own chronon" remains true only for the `Serialized` source.
 Stream C observed that each stamp consumes a chronon number that never gets a tick record, so fetching "the tick that
 produced a stamp" returns the next tick. Determine the intended Chronomatter semantics (stamps vs ticks vs
 `chronon_stamp_count`; AGENTS.md MISC: an expiring chronon is cryptographically disabled from making additional

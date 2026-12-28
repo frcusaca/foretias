@@ -3229,6 +3229,36 @@ mod tests {
         assert_eq!(server.calendar().latest(), Some(1));
     }
 
+    /// RL-2 / RL-7: 1,000 remote stamps from 250 sources within one window grow
+    /// a serialized family's chain by at most G + 1.
+    #[test]
+    fn serialized_family_remote_flood_grows_chain_by_at_most_g_plus_one() {
+        let config = crate::server::StampRateLimitConfig {
+            serialized_accept_remote: true,
+            ..crate::server::StampRateLimitConfig::default()
+        };
+        let server = TimeFamilyServer::new("127.0.0.1:0", 0)
+            .expect("serialized server")
+            .with_stamp_rate_limit(config);
+        let refused = (0..1_000usize)
+            .filter(|i| {
+                let origin = remote_origin((i % 250) as u8);
+                stamp_from(&server, *i, &origin).error.is_some()
+            })
+            .count();
+        let chain = server.calendar().latest().unwrap_or(0);
+        let g = u64::from(config.max_minted_per_window);
+        assert!(chain <= g + 1, "chain {chain} must be <= G + 1 = {}", g + 1);
+        assert_eq!(refused as u64, 1_000 - chain);
+        assert_eq!(
+            server
+                .metrics()
+                .stamps_rate_limited
+                .load(std::sync::atomic::Ordering::Relaxed),
+            refused as u64
+        );
+    }
+
     /// Spec §8.4: tick-rate exhaustion is closed structurally. Remote `stamp`
     /// requests to an oscillator family never change its `tick_count`; every
     /// stamp carries the open chronon's number.

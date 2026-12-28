@@ -487,8 +487,15 @@ cd p2p/core && make install PREFIX=/usr/local
 # `cargo metadata --format-version 1 --no-deps` -> target_directory; p2p/target by default):
 cd p2p && cargo build --release -p foretias-server
 
-# Start server (daemon, ticks every chronon; default chronon is 60 s):
+# Start server (daemon, ticks every chronon; default chronon is 60 s). Stamps are
+# signed by the open chronon's pen and share its number; only the clock opens a
+# chronon (CHRONON_SYNCHRONICITY_SPEC.md §3, B1). Inbound stamps are rate limited
+# per source (--stamp-rate 20 --stamp-burst 40; JSON-RPC -32005 + retry_after_ms):
 target/release/foretias serve --addr 127.0.0.1:4001 --chronon-ns 60000000000
+
+# Serialized source (no clock): every stamp opens its own chronon, local clients
+# only unless --serialized-accept-remote; at most --max-minted-per-chronon (16) per s:
+target/release/foretias serve --addr 127.0.0.1:4001 --serialized
 
 # Start server with persistence (--persist-path is a DIRECTORY; the calendar is
 # saved as <dir>/<TBID_HEX>.json on every stamp and on Ctrl-C/SIGINT):
@@ -760,6 +767,7 @@ All chunk-handling preserves the type-enforced trust boundary — no raw `Chrono
 
 - Genesis verification for `tb_version 1` is restored (LOCAL_SWARM_ENABLEMENT R8): the inbound gate checks the TBID dual-key signature over `tbid ‖ 1 ‖ public_key` and the Ed25519 auto-attestation, and rejects unsigned `tb_version 0` genesis records. `tests/mirror_integration.rs::source_dumps_history_to_mirror` runs un-ignored. `CommunerdetteLine` fetches of a mid-chain record are anchored by walking the chain from genesis or from a cached authenticated checkpoint (LOCAL_SWARM_ENABLEMENT D1, `communerd/chain_anchor.rs`).
 - `DUMP_CHUNK_SIZE` is currently 1 (the spec target is 64 records or 1 MB). Raised once the verifier ships and chunk-size sweeps are measured.
+- Chronon semantics are B1 (`specs/CHRONON_SYNCHRONICITY_SPEC.md` §8.2): an oscillator family's stamps share the open chronon and record k+1 commits pen k's `chronon_stamp_count`; the `Serialized` source keeps one chronon per stamp. The chain descriptor of §8.2 item 8 (`source_kind`, `chronon_ns`, `max_rate_per_s`) is not yet carried in the genesis record; it lands with the v2 genesis (plan Phase 3). Records produced before B1 (e.g. `testdata/swarm_recon_kat.json`) carry one stamp per record and still verify.
 
 ### Spec References
 

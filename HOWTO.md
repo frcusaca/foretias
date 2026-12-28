@@ -72,7 +72,7 @@ Foretias TimeFamilyServer starting...
   TBN    : tf-8313a9ba430174bb
   TBID   : 8313a9ba430174bb23f738d644aeca51...
   Config : TimeFamilyConfig v0.3.0
-  Chronon: 1 second
+  Chronon: 1 second (oscillator: stamps share the open chronon)
 ... INFO TimeFamilyServer TCP listening on 127.0.0.1:4001
 ... INFO Tick #1 tick=1
 ... INFO Tick #2 tick=2
@@ -114,6 +114,20 @@ cat /tmp/hello_world_stamp.json
 ```
 
 The chronon number, content hash, Ed25519 signature, and the server's TBID — all in one self-contained JSON object.
+
+**What the chronon number means.** A chronon is the smallest unit of time this time family vouches for. Every stamp
+made during one chronon carries that chronon's number and is signed by that chronon's key; the key is
+cryptographically disabled when the chronon ends, so nothing can be added to it afterwards. The stamp therefore
+says the message existed no later than the end of chronon 5 of this family, and that it came after everything
+the family stamped in earlier chronons. Stamps never start a new chronon: only the server's clock does (every
+`--chronon-ns`). Several stamps in the same second get the same chronon number; the next calendar record states
+how many stamps the previous chronon's key made. A server started with `--serialized` (or `--chronon-ns 0`) has no
+clock and starts a new chronon for every stamp instead; by default it accepts stamps from local clients only.
+(Definition: `specs/CHRONON_SYNCHRONICITY_SPEC.md` §3; the plain-language wording of §6.1 awaits review, §O Q8.)
+
+A server limits inbound stamp requests per source (default 20 per second, burst 40, ten times that for clients on
+the same machine; `--stamp-rate`, `--stamp-burst`). A refused request gets JSON-RPC error `-32005` with
+`retry_after_ms`.
 
 ### Step 3: Verify — Success case
 
@@ -175,7 +189,7 @@ Expected output (long values shortened):
     {
       "aa_nonce": "wXstVPF7TQoAyq0t2nbKeA",
       "backward_foretis": "Wy4BBBscIIMCV1fOa3lIbb0rwLLQKEHN...",
-      "chronon_stamp_count": 1,
+      "chronon_stamp_count": 0,
       "external_attestations": [],
       "forward_foretis": "t2LMVcByr1MJ6imPSDi-vSC9FmzNGqKJ...",
       "public_key": "-XF3_ObNu9sPrkOyfkgkfiI6W3QSFYhu...",
@@ -193,6 +207,9 @@ Expected output (long values shortened):
 ```
 
 With the wrong message the same command prints `"verified": false`.
+
+`chronon_stamp_count` of record 5 counts the stamps made by chronon 4's key; the stamps of chronon 5 are counted in
+record 6, which chronon 5's key signs as its last act.
 
 Each calendar record contains the `public_key` that was used to verify the stamp stored in `/tmp/hello_world_stamp.json`; this server held the only functioning secret key able to produce a stamp verifiable by this public key, and the expiring chronon is cryptographically disabled from making additional stamps once it produces its `forward_foretis`.
 
