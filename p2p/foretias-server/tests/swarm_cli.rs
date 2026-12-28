@@ -472,11 +472,10 @@ fn default_port_blocks_stay_below_the_ephemeral_range() {
     assert!(overlaps(32700, ALLOCATION_WIDTH, (32768, 60999)));
     assert!(!overlaps(32668, ALLOCATION_WIDTH, (32768, 60999)));
     assert!(!overlaps(61000, ALLOCATION_WIDTH, (32768, 60999)));
-    // Linux default (32768-60999) and the IANA range (49152-65535).
-    for range in [(32768, 60999), (49152, 65535)]
-        .into_iter()
-        .chain(ephemeral_port_range())
-    {
+    // Linux default (32768-60999) and the IANA range (49152-65535). The live
+    // host range is checked where it matters, in `port_base`, so this test
+    // stays host-independent.
+    for range in [(32768, 60999), (49152, 65535)] {
         for base in [DEFAULT_RPC_BASE, DEFAULT_P2P_BASE] {
             assert!(
                 !overlaps(base, ALLOCATION_WIDTH, range),
