@@ -101,7 +101,7 @@ Between family members (internal calls), there is implicit trust — no signatur
 | Component | Key Type | Generated | Persisted | Signs |
 |-----------|----------|-----------|-----------|-------|
 | Chronomatter | Per-tick Ed25519 keypairs | On each tick | No (max 2 retained) | Tick records, auto-attestations |
-| Chronomatter | TBID dual key (Ed25519 ‖ SLH-DSA) | With the TBID, at Chronomatter creation | No (a Chronomatter loaded from a persisted calendar — dormant / verify-only — has none) | Genesis; DHT `PeerRegistrationRecord`s (Ed25519 half only, see below) |
+| Chronomatter | TBID dual key (Ed25519 ‖ SLH-DSA) | With the TBID, at Chronomatter creation | No (a Chronomatter loaded from a persisted calendar — dormant / verify-only — has none) | Genesis; DHT `PeerRegistrationRecord`s (Ed25519 half only, see below); channel-binding proofs (both halves) and authenticated-ping proofs (Ed25519 half) |
 | Calendar | Session Ed25519 key | On Calendar creation | No (per-session) | Foretis for mutual attestation |
 | Communerd | Session Ed25519 key + libp2p transport identity (Ed25519) | On Communerd creation / swarm start | No | Collision heartbeats, probity reports; libp2p Noise / gossipsub transport authentication. **Never** a record that claims a TBID. |
 
@@ -120,7 +120,7 @@ key (dormant / verify-only) cannot register; it only discovers. Unsigned records
 2. Internal calls (Calendar -> Chronomatter, Chronomatter -> Calendar) do NOT need signing. They're within the same trust boundary.
 3. Signing happens at the external boundary: just before transmitting to `CommunerdetteLine` for external delivery.
 4. No component signs for another. Each keeps its own signing key.
-5. `sign_tbid_message` on `TimeFamilyServer` is DEPRECATED. Each component uses its own signing API.
+5. `TimeFamilyServer` has no `sign_tbid_message` (removed 2026-12-28). Each component uses its own signing API; the `channel_bind_challenge` / `authenticated_ping` identity proofs are signed by Chronomatter (`Chronomatter::sign_tbid_message`), the TBID owner.
 
 ### Implementation References
 

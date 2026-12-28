@@ -238,3 +238,21 @@ fn dormant_authenticated_ping_returns_an_error() {
     assert_eq!(err.code, -32000);
     assert!(err.message.contains("signing failed"), "{}", err.message);
 }
+
+#[test]
+fn time_family_server_has_no_tbid_signing_passthrough() {
+    // AGENTS.md § Signing Boundary: the TBID owner (Chronomatter) signs its own
+    // identity proofs; TimeFamilyServer must not offer a TBID signing oracle.
+    // Needles are split so this file does not match itself or the call-site scan.
+    let server_mod = include_str!("../server/mod.rs");
+    let handlers = include_str!("../server/handlers.rs");
+    let method = concat!("sign_", "tbid_message");
+    assert!(
+        !server_mod.contains(&format!("fn {method}")),
+        "TimeFamilyServer must not define {method}"
+    );
+    assert!(
+        !handlers.contains(&format!("server.{method}")),
+        "handlers must not sign through TimeFamilyServer"
+    );
+}
