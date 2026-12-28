@@ -105,8 +105,16 @@
       (2026-12-28 02:19)
 - [ ] Snapshot candidates (`crypto_callsite_snapshot`, `trust_boundary`) regenerated, diff saved, files restored,
       diff presented to the human.
+  - [x] Regenerated, diff saved (`/yolo/chronon-b1-review/crypto_callsite_snapshot.diff`, summary
+        `snapshot_summary.md`), file restored; `trust_boundary_type_usage` unchanged. Awaiting human review.
+        (2026-12-28 02:27)
 - [ ] Gates: fmt, clippy (0 warnings), `cargo test --workspace --no-fail-fast`, Toppoli `--include-ignored`,
       `swarm_cli --include-ignored --test-threads=1`; 10-peer `start_local_peers.py` run: chain growth = clock.
+  - [x] Run on `chronon-b1` with Phase 2 included: fmt and clippy clean; workspace 867 passed, 1 failed
+        (`crypto_callsite_snapshot`, awaiting the human's snapshot approval); ctest green; Toppoli 16/17
+        (`toppoli_l3_stamp` known-blocked); `swarm_cli` 6/6 three runs in a row; 10-peer run chain 61 in 60.9 s
+        on every peer (`/yolo/chronon-b1-review/peers10_b1.md`).
+        (2026-12-28 02:27)
 - [ ] Verify all work is committed to `csync-p1`; merge into `chronon-sync`.
 
 ## Phase 2: Inbound stamp rate limit (S–M, ≈ 1–2 days) — always (B1 and B2)
