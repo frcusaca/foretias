@@ -248,6 +248,16 @@ This spawns **20 foretias servers** on your local machine, each with:
 - `--known-servers` pointing at the **libp2p** host:port of the first 3 peers (`--bootstrap-count`); everything else is discovered through the DHT
 - Its own persist directory `<persist-dir>/peer_<index>/` holding `server.log` and the calendar `<TBID_HEX>.json`
 
+> **Keep both port blocks below the kernel ephemeral range.** Outbound TCP sockets (peers dialing each
+> other, every `foretias` CLI call) get a source port from the ephemeral range — on Linux
+> `cat /proc/sys/net/ipv4/ip_local_port_range`, default `32768 60999`. If a peer's RPC or libp2p port
+> lies inside it, an outbound socket can take that port first and the peer fails to start
+> (`libp2p cannot listen on /ip4/127.0.0.1/tcp/<port>: Address already in use (os error 98)`). The
+> defaults (5000+ RPC, 20000+ libp2p) are below it, and the script refuses `--port-base` /
+> `--p2p-port-base` values whose block overlaps it. Check a block is free first with
+> `ss -ltn`. The same rule applies to the `swarm_cli` test's `FORETIAS_SWARM_RPC_BASE` /
+> `FORETIAS_SWARM_P2P_BASE` (defaults 6100 / 16100; each allocation is 100 ports wide).
+
 Each peer is started roughly as:
 
 ```bash
@@ -561,7 +571,7 @@ foretias inspect-attestations --calendar /tmp/foretias-local-peers-12345/peer_3/
 |------|---------|-------------|
 | `--peers N` | 50 | Number of peers to spawn |
 | `--port-base N` | 5000 | Starting RPC port (peer #0 = 5000, peer #1 = 5001, ...) |
-| `--p2p-port-base N` | 20000 | Starting libp2p port; peer #i gets `--p2p-listen /ip4/127.0.0.1/tcp/<N+i>` (must not overlap the RPC range) |
+| `--p2p-port-base N` | 20000 | Starting libp2p port; peer #i gets `--p2p-listen /ip4/127.0.0.1/tcp/<N+i>` (must not overlap the RPC range; neither block may overlap the kernel ephemeral range) |
 | `--bootstrap-count K` | 3 | Every peer gets `--known-servers 127.0.0.1:<libp2p port>` for the first K peers (never itself) |
 | `--p2p-range START..END` | — | Deprecated; START is used as `--p2p-port-base` |
 | `--chronon-ns N` | 1000000000 | Tick interval in nanoseconds (1s = fast demo) |

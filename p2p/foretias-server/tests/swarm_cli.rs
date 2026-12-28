@@ -23,7 +23,9 @@
 //! Stream A allocation (RPC 6100–6199, P2P 16100–16199) so the stages can run
 //! in parallel within this binary. `FORETIAS_SWARM_RPC_BASE` /
 //! `FORETIAS_SWARM_P2P_BASE` move the allocation (e.g. to another agent's port
-//! block on a shared host). Every child process gets its own `HOME` so the
+//! block on a shared host); a base whose 100-port allocation overlaps the
+//! kernel ephemeral range is refused (outbound sockets would steal listen
+//! ports). Every child process gets its own `HOME` so the
 //! config file and rolling log are never shared with other runs.
 
 use std::collections::BTreeSet;
@@ -425,12 +427,62 @@ fn chronon_split(calendar: &Path) -> ChrononSplit {
 // ── Small utilities ──────────────────────────────────────────────────────────
 
 /// Port allocation base from `var`, or `default` when unset.
+///
+/// Panics when the allocation overlaps the kernel ephemeral port range: an
+/// outbound socket (another peer's dial, the CLI client) can be handed a port
+/// in that range before the peer that should listen there binds it, and the
+/// peer then fails to start (3 of 6 finalize runs on 47400–47599 did).
 fn port_base(var: &str, default: u16) -> u16 {
-    match std::env::var(var) {
+    let base = match std::env::var(var) {
         Ok(v) => v
             .parse()
             .unwrap_or_else(|e| panic!("{var}={v} is not a port: {e}")),
         Err(_) => default,
+    };
+    if let Some((lo, hi)) = ephemeral_port_range() {
+        assert!(
+            !overlaps(base, ALLOCATION_WIDTH, (lo, hi)),
+            "{var}={base}: ports {base}..{} overlap the kernel ephemeral range {lo}-{hi} \
+             (/proc/sys/net/ipv4/ip_local_port_range); choose a base below {lo}",
+            u32::from(base) + u32::from(ALLOCATION_WIDTH) - 1
+        );
+    }
+    base
+}
+
+/// Ports one port-base allocation spans (port blocks of 10, see `Swarm::start`).
+const ALLOCATION_WIDTH: u16 = 100;
+
+/// Kernel ephemeral (outbound) port range, where the OS exposes it.
+fn ephemeral_port_range() -> Option<(u16, u16)> {
+    let text = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?;
+    let mut bounds = text.split_whitespace().map(str::parse::<u16>);
+    Some((bounds.next()?.ok()?, bounds.next()?.ok()?))
+}
+
+/// Whether `width` ports from `base` intersect the inclusive range `lo..=hi`.
+fn overlaps(base: u16, width: u16, (lo, hi): (u16, u16)) -> bool {
+    let (start, end) = (u32::from(base), u32::from(base) + u32::from(width));
+    start <= u32::from(hi) && end > u32::from(lo)
+}
+
+#[test]
+fn default_port_blocks_stay_below_the_ephemeral_range() {
+    assert!(overlaps(47400, ALLOCATION_WIDTH, (32768, 60999)));
+    assert!(overlaps(32700, ALLOCATION_WIDTH, (32768, 60999)));
+    assert!(!overlaps(32668, ALLOCATION_WIDTH, (32768, 60999)));
+    assert!(!overlaps(61000, ALLOCATION_WIDTH, (32768, 60999)));
+    // Linux default (32768-60999) and the IANA range (49152-65535).
+    for range in [(32768, 60999), (49152, 65535)]
+        .into_iter()
+        .chain(ephemeral_port_range())
+    {
+        for base in [DEFAULT_RPC_BASE, DEFAULT_P2P_BASE] {
+            assert!(
+                !overlaps(base, ALLOCATION_WIDTH, range),
+                "{base} vs {range:?}"
+            );
+        }
     }
 }
 

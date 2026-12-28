@@ -45,7 +45,10 @@ import time
 DEFAULT_PEERS = 50
 DEFAULT_PORT_BASE = 5000
 # P2P ports start well away from the RPC block so that hundreds of peers fit
-# in both ranges without overlap (5000+N RPC, 20000+N P2P).
+# in both ranges without overlap (5000+N RPC, 20000+N P2P). Both blocks must
+# stay below the kernel ephemeral range (Linux default 32768-60999): an
+# outbound socket handed a port there before its peer binds it makes that peer
+# fail to start. _parse_args refuses overlapping blocks.
 DEFAULT_P2P_PORT_BASE = 20000
 DEFAULT_BOOTSTRAP_COUNT = 3
 DEFAULT_CHRONON_NS = 1_000_000_000  # 1 second
@@ -1069,7 +1072,29 @@ def _parse_args():
     if rpc.start < p2p.stop and p2p.start < rpc.stop:
         parser.error(f"RPC ports {rpc.start}-{rpc.stop - 1} overlap P2P ports "
                      f"{p2p.start}-{p2p.stop - 1}")
+    ephemeral = ephemeral_port_range()
+    if ephemeral:
+        lo, hi = ephemeral
+        for name, ports in (("RPC", rpc), ("P2P", p2p)):
+            if ports.start <= hi and ports.stop > lo:
+                parser.error(
+                    f"{name} ports {ports.start}-{ports.stop - 1} overlap the kernel ephemeral "
+                    f"range {lo}-{hi} ({EPHEMERAL_RANGE_FILE}); outbound connections can take "
+                    f"a listen port before its peer binds it. Choose a base below {lo}.")
     return args
+
+
+EPHEMERAL_RANGE_FILE = "/proc/sys/net/ipv4/ip_local_port_range"
+
+
+def ephemeral_port_range():
+    """Kernel ephemeral (outbound) port range as (lo, hi), or None if unknown."""
+    try:
+        with open(EPHEMERAL_RANGE_FILE) as f:
+            lo, hi = (int(x) for x in f.read().split()[:2])
+    except (OSError, ValueError):
+        return None
+    return lo, hi
 
 
 def main():
