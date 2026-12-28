@@ -2,6 +2,21 @@
 
 file | inner | context | UnverifiedSignatureEnvelope | CleanAuthenticated | Externalized
 ========================================================================================================================
+core-engine/src/foretias/calendar.rs | ChrononRecord | fn::remote_tick | - | Y | -
+core-engine/src/foretias/calendar.rs | ChrononRecord | impl::Calendar::fn::record_external_attestation | - | Y | -
+core-engine/src/foretias/calendar.rs | ForetisRecord | fn::remote_stamp | - | Y | -
+core-engine/src/foretias/calendar.rs | ForetisRecord | impl::Calendar::fn::record_external_attestation | - | Y | -
+core-engine/src/foretias/chain_walk.rs | ChrononRecord | fn::no_observe | - | Y | -
+core-engine/src/foretias/chain_walk.rs | ChrononRecord | fn::observe_can_stop_the_walk | - | Y | -
+core-engine/src/foretias/chain_walk.rs | ChrononRecord | fn::walk_forward | - | Y | -
+core-engine/src/foretias/chain_walk.rs | ChrononRecord | fn::walk_to | - | Y | -
+core-engine/src/foretias/chain_walk.rs | ChrononRecord | impl::ChainWalk::fn::advance | - | Y | -
+core-engine/src/foretias/chain_walk.rs | ChrononRecord | impl::ChainWalk::fn::from_checkpoint | - | Y | -
+core-engine/src/foretias/chain_walk.rs | ChrononRecord | impl::ChainWalk::fn::head | - | Y | -
+core-engine/src/foretias/chain_walk.rs | ChrononRecord | impl::ChainWalk::fn::into_head | - | Y | -
+core-engine/src/foretias/chain_walk.rs | ChrononRecord | struct::ChainWalk | - | Y | -
+core-engine/src/foretias/clean_auth.rs | ChrononRecord | fn::gate | - | Y | -
+core-engine/src/foretias/clean_auth.rs | ChrononRecord | fn::gate_chain | - | Y | -
 core-engine/src/foretias/clean_auth.rs | ChrononRecord | fn::test_unprocessed_cannot_be_used_as_clean_authenticated | Y | - | -
 core-engine/src/foretias/clean_auth.rs | ChrononRecord | impl::CleanAuthenticated | - | Y | -
 core-engine/src/foretias/clean_auth.rs | ChrononRecord | impl::CleanAuthenticated::fn::externalize | - | - | Y
@@ -36,6 +51,7 @@ core-engine/src/probity/report.rs | ProbityReportRecord | impl::CleanAuthenticat
 core-engine/src/probity/report.rs | ProbityReportRecord | impl::UnverifiedSignatureEnvelope | Y | - | -
 core-engine/src/probity/report.rs | ProbityReportRecord | impl::UnverifiedSignatureEnvelope::fn::into_clean_authenticated | - | Y | -
 core-engine/src/probity/report.rs | ProbityReportRecord | impl::UnverifiedSignatureEnvelope::fn::verify | - | Y | -
+foretias-client/src/foretias.rs | ChrononRecord | fn::authenticated_chronon | - | Y | -
 foretias-server/src/calendar_store/encrypted_jsonl.rs | ChrononRecord | fn::make_tick | - | - | Y
 foretias-server/src/calendar_store/encrypted_jsonl.rs | ChrononRecord | fn::merkle_root_sixty_four_ticks | - | - | Y
 foretias-server/src/calendar_store/encrypted_jsonl.rs | ChrononRecord | fn::migrate_plaintext | - | - | Y
@@ -47,14 +63,24 @@ foretias-server/src/calendar_store/mod.rs | ChrononRecord | fn::find_tick_index_
 foretias-server/src/calendar_store/mod.rs | ChrononRecord | impl::CalendarStore::fn::get_chronon | - | Y | -
 foretias-server/src/calendar_store/mod.rs | ChrononRecord | impl::CalendarStore::fn::get_chronon_chain | - | Y | -
 foretias-server/src/calendar_store/mod.rs | ChrononRecord | other | - | Y | -
+foretias-server/src/communerd/chain_anchor.rs | ChrononRecord | fn::fetch_chronon | - | Y | -
+foretias-server/src/communerd/chain_anchor.rs | ChrononRecord | fn::is_stride | - | Y | -
+foretias-server/src/communerd/chain_anchor.rs | ChrononRecord | impl::ChainAnchorCache::fn::admit | - | Y | -
+foretias-server/src/communerd/chain_anchor.rs | ChrononRecord | impl::ChainAnchorCache::fn::anchored_chronon | - | Y | -
+foretias-server/src/communerd/chain_anchor.rs | ChrononRecord | impl::ChainAnchorCache::fn::anchored_latest | - | Y | -
+foretias-server/src/communerd/chain_anchor.rs | ChrononRecord | impl::ChainAnchorCache::fn::anchored_slice | - | Y | -
+foretias-server/src/communerd/chain_anchor.rs | ChrononRecord | impl::ChainAnchorCache::fn::plant_checkpoint | - | Y | -
+foretias-server/src/communerd/chain_anchor.rs | ChrononRecord | struct::Checkpoint | - | Y | -
 foretias-server/src/communerd/communerdette.rs | AuthenticatedPong | impl::UnverifiedSignatureEnvelopeAuthenticatedPong::fn::verify | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ChrononRecord | fn::dummy_chronon_record | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ChrononRecord | impl::Communerdette::fn::execute_calendar_slice | - | Y | -
+foretias-server/src/communerd/communerdette.rs | ChrononRecord | impl::Communerdette::fn::execute_latest_chronon | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ChrononRecord | impl::Communerdette::fn::execute_tick | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ChrononRecord | impl::CommunerdetteExecutor::fn::gate_chronon_records | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ChrononRecord | impl::CommunerdetteExecutor::fn::gate_foretis | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ChrononRecord | impl::CommunerdetteLine::fn::get_calendar_slice | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ChrononRecord | impl::CommunerdetteLine::fn::get_chronon | - | Y | -
+foretias-server/src/communerd/communerdette.rs | ChrononRecord | impl::CommunerdetteLine::fn::get_latest_chronon | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ChrononRecord | other | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ForetisRecord | impl::Communerdette::fn::execute_stamp | - | Y | -
 foretias-server/src/communerd/communerdette.rs | ForetisRecord | impl::CommunerdetteExecutor::fn::gate_foretis | Y | Y | -
@@ -66,6 +92,7 @@ foretias-server/src/communerd/tiers.rs | ForetisRecord | impl::CommunerdP2P::fn:
 foretias-server/src/communerd/tiers.rs | ForetisRecord | impl::CommunerdP2P::fn::stamp_chronon | - | Y | -
 foretias-server/src/communerd/tiers.rs | ForetisRecord | impl::CommunerdServer::fn::route_stamp | - | Y | -
 foretias-server/src/communerd/tiers.rs | ForetisRecord | impl::CommunerdServer::fn::stamp_chronon | - | Y | -
+foretias-server/src/server/handlers.rs | ChrononRecord | fn::cross_node_verify | - | Y | -
 foretias-server/src/server/handlers.rs | ChrononRecord | fn::insert_ship_ack_records | - | Y | -
 foretias-server/src/server/handlers.rs | ChrononRecord | fn::parse_history_dump_chunk_params | Y | - | -
 foretias-server/src/server/handlers.rs | ChrononRecord | fn::parse_ship_ack_records | Y | - | -
@@ -75,17 +102,18 @@ foretias-server/src/server/handlers.rs | ChrononRecord | fn::verify_ship_ack_cha
 foretias-server/src/server/handlers.rs | ChrononRecord | fn::verify_stream_tick_record | Y | Y | -
 foretias-server/src/server/handlers.rs | ForetisRecord | fn::build_route_stamp_response | - | Y | -
 foretias-server/src/server/handlers.rs | ForetisRecord | fn::cross_node_verify | Y | - | -
+foretias-server/src/server/handlers.rs | ForetisRecord | impl::CrossNodeVerdict::fn::from_gate | - | Y | -
 
 
 === Cross-Tabulation ===
 
 crate | wrapper | inner | count
 ================================================================================
-core-engine | CleanAuthenticated | ChrononRecord | 9
+core-engine | CleanAuthenticated | ChrononRecord | 24
 core-engine | CleanAuthenticated | EpochSnapshotRecord | 3
-core-engine | CleanAuthenticated | ForetisRecord | 3
+core-engine | CleanAuthenticated | ForetisRecord | 5
 core-engine | CleanAuthenticated | ProbityReportRecord | 3
-core-engine | CleanAuthenticated | T | 6
+core-engine | CleanAuthenticated | T | 7
 core-engine | CleanAuthenticated | u32 | 2
 core-engine | Externalized | ChrononRecord | 1
 core-engine | Externalized | EpochSnapshotRecord | 1
@@ -98,9 +126,10 @@ core-engine | UnverifiedSignatureEnvelope | FamilyRecord | 1
 core-engine | UnverifiedSignatureEnvelope | ForetisRecord | 1
 core-engine | UnverifiedSignatureEnvelope | ProbityReportRecord | 1
 core-engine | UnverifiedSignatureEnvelope | T | 5
+foretias-client | CleanAuthenticated | ChrononRecord | 1
 foretias-server | CleanAuthenticated | AuthenticatedPong | 1
-foretias-server | CleanAuthenticated | ChrononRecord | 23
-foretias-server | CleanAuthenticated | ForetisRecord | 10
+foretias-server | CleanAuthenticated | ChrononRecord | 34
+foretias-server | CleanAuthenticated | ForetisRecord | 11
 foretias-server | CleanAuthenticated | u8 | 1
 foretias-server | Externalized | ChrononRecord | 7
 foretias-server | Externalized | u8 | 1
@@ -119,11 +148,11 @@ foretias-server | UnverifiedSignatureEnvelope | u8 | 1
 wrapper | inner/context | count
 ================================================================================
 CleanAuthenticated | AuthenticatedPong | 1
-CleanAuthenticated | ChrononRecord | 32
+CleanAuthenticated | ChrononRecord | 59
 CleanAuthenticated | EpochSnapshotRecord | 3
-CleanAuthenticated | ForetisRecord | 13
+CleanAuthenticated | ForetisRecord | 16
 CleanAuthenticated | ProbityReportRecord | 3
-CleanAuthenticated | T | 6
+CleanAuthenticated | T | 7
 CleanAuthenticated | u32 | 2
 CleanAuthenticated | u8 | 1
 Externalized | ChrononRecord | 8

@@ -140,7 +140,8 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
       (2026-12-27 18:50)
 - [x] 10-peer scripted re-run (`/yolo/swarm-enablement-finalize/peers10_demo.md`): 9/9 discovery for all 10 peers, cross-verify true on peers 3/5/8, 44 attestations per peer all VALID; per peer in 46.0 s: 46 clock chronons (1.00/s), 80–90 stamp-minted (attestation stamps), `tick_count` ~3/s (was ~35/s)
       (2026-12-27 18:53)
-- [ ] Human: option (B) — timer-driven chronons, many stamps per chronon key (FORETIAS_2_P2P_2 §7, FORETIAS_2_P2P_5 "tick advance is timer-driven, not stamp-driven", foretias-v1 non-serialized) vs the per-stamp chronon of R9 / SCOPE_REDUCTION F5 / RUST_THREE_LEVEL F4 / THIN_CLIENT F5
+- [x] Human: option (B) — timer-driven chronons, many stamps per chronon key (FORETIAS_2_P2P_2 §7, FORETIAS_2_P2P_5 "tick advance is timer-driven, not stamp-driven", foretias-v1 non-serialized) vs the per-stamp chronon of R9 / SCOPE_REDUCTION F5 / RUST_THREE_LEVEL F4 / THIN_CLIENT F5 — human 2026-12-28 (P4): a chronon is the smallest unit of time; events between clock ticks are signed to that chronon (optionally sequence-numbered). (B) is the meaning. Implementation tracked in `specs/CHRONON_SYNCHRONICITY_SPEC.md` (new Major)
+      (2026-12-28 01:21)
 - [ ] Open (tick-rate exhaustion, FORETIAS_2_P2P_5): under (A) a remote peer can still grow a family's chain by sending `stamp` requests (each mints a chronon); needs (B) or an inbound stamp rate limit
 
 ## Finalize
@@ -152,7 +153,8 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
         (2026-12-24 12:12)
   - [x] libp2p: requester TBID must have a verified, TBID-owner-signed DHT registration naming the authenticated PeerId; PtP Noise and HTTP carry no TBID-bound identity and are refused (`REQUESTER_NOT_BOUND`, -32002)
         (2026-12-24 12:12)
-  - [ ] Human: confirm that a TBID-owner-signed registration (D7) counts as the "application-level binding proof" SAFETY.md requires before a DHT claim is trusted (otherwise refuse on libp2p too)
+  - [x] Human: confirm that a TBID-owner-signed registration (D7) counts as the "application-level binding proof" SAFETY.md requires before a DHT claim is trusted (otherwise refuse on libp2p too) — confirmed 2026-12-28 (P3: "if signature is via TBID seems fine")
+        (2026-12-28 01:21)
   - [ ] `handle_channel_bind_challenge` / `handle_authenticated_ping` still call `TimeFamilyServer::sign_tbid_message` (not on the stamp_my_chronon path) — route through Chronomatter's signer
 - [ ] On `swarm-enablement`: `cargo fmt --check`, `cargo clippy --workspace --all-targets` (0 warnings),
       `cargo test --workspace`, Toppoli `--include-ignored`, `swarm_cli` `--include-ignored` all pass
@@ -161,7 +163,8 @@ Paired spec: `LOCAL_SWARM_ENABLEMENT_SPEC.md`. Major: Local Swarm Enablement.
   - [ ] Toppoli 16/17: `toppoli_l3_stamp` is the known-blocked test (no TBID routing in Toppoli)
   - [x] `swarm_cli` 5/5 in 3 of 6 runs; every failure was a P2P listen-port bind collision with a kernel ephemeral port (finalize port block 47400–47599 lies inside 32768–60999); re-run on the default 6100/16100 block — Stream I: 3 consecutive runs, 5/5 each
         (2026-12-27 18:50)
-  - [ ] Human approves the regenerated `trust_boundary` and `crypto_callsite_snapshot` snapshots
+  - [x] Human approves the regenerated `trust_boundary` and `crypto_callsite_snapshot` snapshots — approved 2026-12-28 (P1); accepted candidate byte-identical to the reviewed diff
+        (2026-12-28 01:21)
 - [x] Scripted `start_local_peers.py --peers 10` run: peers discovered, cross-verify true, attestations > 0
       (2026-12-24 12:12)
   - [ ] Observed in that run (`--attest-every 1`, 1 s chronon): `tick_count` reached ~2 500 per peer in ~70 s and each calendar held ~1 100–1 250 attestations, i.e. chronons advance ~35/s, not 1/s — attestation stamps consume chronons and appear to re-trigger scheduling. Decide whether `every_n_chronons` should count only clock ticks — interim (A) implemented (clock chronons only, Stream I a51a9d7); (B) pending human

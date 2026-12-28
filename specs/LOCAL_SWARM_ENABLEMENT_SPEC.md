@@ -210,3 +210,12 @@ last-writer-wins redesign (record as a finding if observed), bindings.
   "tick-rate exhaustion"). Option (B), timer-driven chronons with many stamps per pen (FORETIAS_2_P2P_2 §7
   @human note), conflicts with older per-stamp tests and R9; recommended to land with the CNSA 2.0 record
   format v2 (Merkle-batched stamps), which already has that shape. Human decision pending.
+
+### Human confirmations (2026-12-28)
+- P1: snapshot candidate approved (accepted byte-identical to the reviewed diff).
+- P2: Noise 3a/3b merge, rejection of unsigned DHT registration records, and the recommended D2–D9 defaults confirmed.
+- P3: a TBID-owner-signed DHT registration naming the PeerId is accepted as the binding proof for
+  `stamp_my_chronon` on libp2p.
+- P4 / D10: the human defined the chronon as the smallest unit of time of a time being; all events between clock
+  ticks are signed to that chronon (optionally ordered by a stamp sequence number). Option (B) is therefore the
+  intended semantics; D10's (A) is an interim. Follow-up Major: `specs/CHRONON_SYNCHRONICITY_SPEC.md`.
