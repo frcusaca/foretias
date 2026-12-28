@@ -12,6 +12,8 @@ pub mod libp2p_transport;
 pub mod p2p;
 pub mod peer_pool;
 pub mod registration;
+#[cfg(test)]
+mod tbid_proof_handler_tests;
 pub mod tiers;
 pub mod transport;
 
