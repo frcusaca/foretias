@@ -882,6 +882,52 @@ Expressions of uncertainty and hypotheticals, such as "perhaps", "maybe", "possi
 "Continue." is uttered when the humans sees output on the screen that they think is incomplete. The best course of action, irrespective of actual status, is to summarize the progress made in the most recent few turns of conversation. If indeed the progress was ended or blocked by nonresponsive sub-agents, then take approrpiate action. If the short term task is truely complete, still output the summary, but also present outstanding todo items as well as other possible next steps for human to decide. Human may decide previous task is not complete and needs more work, or they may agree previous task was complete and move on to one of the options for next steps.
 
 
+### Communicating with Human (Mandatory)
+
+Rules learned from working sessions. They apply to every reply, report, briefing and plan.
+
+**1. Resolve every dense reference in the same reply.** A reference like "Q1–Q10", "P11", "§13.4", "A22/FQ5" or
+"Stream E" must be decodable without scrolling back or searching.
+- Give the file path where the item is defined, plus a few words on what each item is.
+- The resolution does not have to sit inside the sentence. A short table or list near the description is fine.
+- **Prefix vs suffix:** in a chat reply, put the overview, the asks and the decisions *first* and the reference
+  table at the *end*. The human reads the summary first and scrolls down to look things up. When the reply
+  *presents* a document, the reference block may lead.
+- Keep it terse: path, ID, a few words. Example:
+  `Q1, Q5: /yolo/P10-CHRONON-QUESTIONS-2026-12-28.md (Q1 merge B1 now?, Q5 serialized families and remote stamps)`.
+
+**2. Never edit a file the human is annotating.** Once the human starts adding `(@agent …)` comments, or says
+they are reviewing a file, do not write to it until they hand it back ("I will review again", "done", …). The
+human edits in an external viewer, so concurrent writes clobber each other. Meanwhile, answer in chat or in a
+separate file. When the file comes back:
+- keep the human's text verbatim;
+- reply with nested `(@human …)` blocks (see Embedded Communications);
+- keep an "answers so far" table at the top: item, answer, status.
+
+**3. Decisions go in a file, not interactive dialogs, after long breaks or for more than ~3 questions.**
+- Write a tutorial or context section first, then the questions. Each question gets a searchable header
+  (`### Q7 — …`), options labelled (a)/(b)/…, and the recommendation marked.
+- Every question must stand alone: say what it is about and what each answer changes.
+- Record answers as they arrive, and say which work each one unblocks.
+
+**4. Separate *current* behaviour from *planned* behaviour.** Describe what the code does today from the code,
+not from the specs. Mark planned or specified behaviour explicitly ("specified in X, not built"). Do not present
+a draft spec as reality.
+
+**5. Report outcomes plainly.** Give gate results with numbers (passed / failed / ignored), name every test that
+still fails and why, and say what was skipped. Snapshot and known-answer (KAT) fixtures are never accepted
+without explicit human approval: list the candidate diffs with their paths and wait.
+
+**6. Long agent jobs: work in small, durable steps.** API streams can drop mid-response (`server_error`); that
+is an infrastructure interruption, not a refusal, and uncommitted work is lost.
+- The coordinating agent splits work into small single-purpose jobs (one fix, one test file, one doc section,
+  one gate run), each with exact file paths and acceptance criteria. Hand them to cheaper subagents where they
+  can do them confidently.
+- Each job commits, and pushes its feature branch, after every meaningful step.
+- On interruption, check the branch's commits and resume. Do not restart from scratch.
+- Keep review artefacts (transcripts, snapshot diffs, reports) in the repo or another durable directory.
+  Session scratch and tmp directories can be wiped on slot restart.
+
 ### When in Doubt
 
 When uncertain, choose the design that is easiest to prove correct, easiest to test, and easiest for the next human to understand.
